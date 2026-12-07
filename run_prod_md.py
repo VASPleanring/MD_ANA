@@ -167,10 +167,15 @@ def main(argv=None) -> int:
         t_ps = k * args.dt * 1e-3
         E = float(atoms.get_potential_energy())
         E_b = float(getattr(atoms.calc, "last_bias_E", 0.0)) if isinstance(atoms.calc, accel.BondGuard) else 0.0
+        T = float(atoms.get_temperature())
         snap = atoms.copy()
         snap.set_constraint()
-        snap.info["t_ps"] = round(t_ps, 6)
-        snap.info["energy"] = round(E - E_b, 6)
+        # Reset info dict to clean string keys only (avoids ASE extxyz crash on legacy int keys like `1=T`)
+        snap.info = {
+            "t_ps": round(t_ps, 6),
+            "energy": round(E - E_b, 6),
+            "T_K": round(T, 3),
+        }
         write(traj_path, snap, format="extxyz", append=(n_dumped[0] > 0))
         n_dumped[0] += 1
 
