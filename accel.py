@@ -85,6 +85,14 @@ def load_standard_calculator(model, head=None, dtype="float32"):
     kw = dict(model_paths=model, device="cuda", default_dtype=dtype)
     if head:
         kw["head"] = head
+    # 若已安装 cuequivariance_ops_torch，即使缺少 nvalchemiops 也可开启 CuEq GPU 加速
+    try:
+        import cuequivariance_ops_torch  # noqa: F401
+        calc = MACECalculator(**kw, enable_cueq=True)
+        log.info("[后端] MACECalculator (标准 + CuEq 加速, %s)", dtype)
+        return calc
+    except Exception as e:  # noqa: BLE001
+        log.debug("标准 MACECalculator 未启用 CuEq: %s: %s", type(e).__name__, e)
     log.info("[后端] MACECalculator (标准, %s)", dtype)
     return MACECalculator(**kw)
 
