@@ -76,6 +76,21 @@ python analyze_md.py --traj PSfinal_equilibrated.xyz --outdir single_frame_out
 python examples/test_synthetic_demo.py
 ```
 
+
+### 5. 从 21 步平衡末帧续跑成品 MD（导出多帧轨迹用于 MSD 与停留时间分析）
+```bash
+python run_prod_md.py \
+  --equil-dir /path/to/21step_out \
+  --outdir prod_nvt_500ps \
+  --ensemble NVT --temp 298 --duration-ps 500 --dump-ps 0.5 --gpu 0
+```
+跑完后直接对 `prod_nvt_500ps/prod_traj.extxyz` 与 `prod_nvt_500ps/prod_timeseries.csv` 运行 `analyze_md.py`。
+
+### 6. 一键导出目录诊断信息（便于反馈与排查）
+```bash
+python diagnose_dir.py /path/to/21step_out --out diagnostic_feedback.txt
+```
+
 ## 常用参数说明
 
 | 参数 | 默认值 | 说明 |

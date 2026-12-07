@@ -254,6 +254,7 @@ def analyze_residence_and_solvation(
             "cn_mean": float(np.mean(cn_t)),
             "cn_std": float(np.std(cn_t, ddof=1)) if n_frames > 1 else 0.0,
             "cn_t": cn_t,
+            "cn_per_ion_mean": np.mean(cn_per_ion_t, axis=0),
             "times_ps": traj.times_ps,
             "lags_ps": lags_ps,
             "C_intermittent": c_i,
