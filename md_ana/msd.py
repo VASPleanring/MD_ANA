@@ -1,0 +1,307 @@
+"""MSD, diffusion coefficient, sliding-window D(t), non-Gaussian parameter, and van Hove analysis."""
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .io import Trajectory, unwrap_positions
+
+# Elementary charge (C), Boltzmann constant (J/K), 1 A^2/ps = 1e-4 cm^2/s = 1e-8 m^2/s
+_E_CHARGE = 1.602176634e-19
+_K_B = 1.380649e-23
+DEFAULT_CHARGES: Dict[str, int] = {"Li": 1, "Na": 1, "K": 1, "Mn": 2, "Mg": 2, "Zn": 2}
+
+
+def _autocorr_fft_1d(x: np.ndarray) -> np.ndarray:
+    """Exact unnormalized autocorrelation sum_{k=0}^{N-1-m} x[k] * x[k+m] via FFT."""
+    n = len(x)
+    nfft = 1 << (2 * n - 1).bit_length()
+    fx = np.fft.rfft(x, n=nfft)
+    ac = np.fft.irfft(fx * np.conj(fx), n=nfft)[:n]
+    return ac
+
+
+def msd_fft_per_atom(pos: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute exact multi-origin time-averaged MSD for each atom via FFT (O(T log T)).
+
+    Parameters
+    ----------
+    pos : ndarray, shape (T, N_sel, 3)
+        Unwrapped atomic positions (Å).
+
+    Returns
+    -------
+    msd_atom : ndarray, shape (T, N_sel)
+        Total 3D MSD(lag) for each atom (Å^2).
+    msd_xyz : ndarray, shape (T, 3)
+        Species-averaged directional MSD_x, MSD_y, MSD_z (Å^2).
+    """
+    n_frames, n_sel, _ = pos.shape
+    msd_atom = np.zeros((n_frames, n_sel), dtype=np.float64)
+    msd_xyz = np.zeros((n_frames, 3), dtype=np.float64)
+    if n_frames < 2 or n_sel == 0:
+        return msd_atom, msd_xyz
+
+    counts = np.arange(n_frames, 0, -1, dtype=np.float64)  # N - m
+
+    for i in range(n_sel):
+        r = pos[:, i, :]  # (T, 3)
+        d2 = np.sum(r * r, axis=1)  # (T,)
+        # Q(m) = sum_{k=0}^{T-1-m} (|r(k)|^2 + |r(k+m)|^2)
+        s1 = np.zeros(n_frames, dtype=np.float64)
+        s1[0] = 2.0 * np.sum(d2)
+        if n_frames > 1:
+            csum_fwd = np.cumsum(d2)
+            csum_rev = np.cumsum(d2[::-1])
+            # For lag m >= 1: sum_{k=0}^{T-1-m} d2[k] + sum_{k=m}^{T-1} d2[k]
+            s1[1:] = csum_fwd[n_frames - 2::-1] + csum_rev[n_frames - 2::-1]
+
+        ac_xyz = np.zeros((n_frames, 3), dtype=np.float64)
+        for dim in range(3):
+            ac_xyz[:, dim] = _autocorr_fft_1d(r[:, dim])
+            # Component-wise MSD
+            d2_c = r[:, dim] ** 2
+            s1_c = np.zeros(n_frames, dtype=np.float64)
+            s1_c[0] = 2.0 * np.sum(d2_c)
+            if n_frames > 1:
+                cf = np.cumsum(d2_c)
+                cr = np.cumsum(d2_c[::-1])
+                s1_c[1:] = cf[n_frames - 2::-1] + cr[n_frames - 2::-1]
+            msd_xyz[:, dim] += np.maximum(0.0, (s1_c - 2.0 * ac_xyz[:, dim]) / counts)
+
+        ac_tot = np.sum(ac_xyz, axis=1)
+        msd_atom[:, i] = np.maximum(0.0, (s1 - 2.0 * ac_tot) / counts)
+
+    msd_xyz /= float(n_sel)
+    msd_atom[0, :] = 0.0
+    msd_xyz[0, :] = 0.0
+    return msd_atom, msd_xyz
+
+
+def fit_diffusion(
+    lags_ps: np.ndarray,
+    msd_total: np.ndarray,
+    msd_atom: Optional[np.ndarray] = None,
+    fit_frac: Tuple[float, float] = (0.2, 0.7),
+) -> Dict[str, float]:
+    """Fit 3D Einstein relation MSD(t) = 6 D t + c on the specified lag fraction."""
+    n = len(lags_ps)
+    i0 = max(1, int(np.floor(n * fit_frac[0])))
+    i1 = max(i0 + 2, int(np.ceil(n * fit_frac[1])))
+    i1 = min(i1, n)
+    if i1 - i0 < 2:
+        return {
+            "D_A2_per_ps": float("nan"),
+            "D_cm2_per_s": float("nan"),
+            "D_err_cm2_per_s": float("nan"),
+            "r2": float("nan"),
+            "beta_loglog": float("nan"),
+            "fit_t_start_ps": float("nan"),
+            "fit_t_end_ps": float("nan"),
+        }
+
+    x = lags_ps[i0:i1]
+    y = msd_total[i0:i1]
+    slope, intercept = np.polyfit(x, y, 1)
+    y_pred = slope * x + intercept
+    ss_res = float(np.sum((y - y_pred) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-18 else float("nan")
+
+    D_A2_ps = float(slope / 6.0)
+    D_cm2_s = D_A2_ps * 1e-4
+
+    # Log-log diffusive exponent beta = d(ln MSD)/d(ln t)
+    pos_mask = (x > 0) & (y > 0)
+    if np.sum(pos_mask) >= 2:
+        beta = float(np.polyfit(np.log(x[pos_mask]), np.log(y[pos_mask]), 1)[0])
+    else:
+        beta = float("nan")
+
+    # Standard error across individual ions
+    d_err_cm2_s = float("nan")
+    if msd_atom is not None and msd_atom.shape[1] > 1:
+        ion_ds = []
+        for k in range(msd_atom.shape[1]):
+            sk, _ = np.polyfit(x, msd_atom[i0:i1, k], 1)
+            ion_ds.append(sk / 6.0 * 1e-4)
+        d_err_cm2_s = float(np.std(ion_ds, ddof=1) / np.sqrt(len(ion_ds)))
+
+    return {
+        "D_A2_per_ps": D_A2_ps,
+        "D_cm2_per_s": D_cm2_s,
+        "D_err_cm2_per_s": d_err_cm2_s,
+        "intercept_A2": float(intercept),
+        "r2": float(r2),
+        "beta_loglog": beta,
+        "fit_t_start_ps": float(x[0]),
+        "fit_t_end_ps": float(x[-1]),
+    }
+
+
+def compute_ngp_and_vanhove(
+    pos_sel: np.ndarray,
+    dt_ps: float,
+    max_lag_frames: Optional[int] = None,
+    r_max: float = 10.0,
+    n_bins: int = 100,
+) -> Dict[str, object]:
+    """Compute Non-Gaussian parameter alpha_2(t) and self van Hove distribution Gs(r, t)."""
+    n_frames, n_sel, _ = pos_sel.shape
+    if n_frames < 4 or n_sel == 0:
+        return {"available": False}
+
+    max_lag = min(n_frames // 2, max_lag_frames or (n_frames // 2))
+    # Subsample lags logarithmically + linearly for efficiency on long trajectories
+    if max_lag > 80:
+        lag_indices = np.unique(
+            np.concatenate([
+                np.arange(1, min(20, max_lag)),
+                np.geomspace(20, max_lag - 1, 60).astype(int),
+            ])
+        )
+    else:
+        lag_indices = np.arange(1, max_lag)
+
+    alpha2 = np.zeros(len(lag_indices), dtype=np.float64)
+    lags_ps = lag_indices * dt_ps
+    for idx, lag in enumerate(lag_indices):
+        disp = pos_sel[lag:] - pos_sel[:-lag]  # (T-lag, N, 3)
+        r2 = np.sum(disp * disp, axis=-1)
+        m2 = float(np.mean(r2))
+        m4 = float(np.mean(r2 * r2))
+        alpha2[idx] = (3.0 * m4 / (5.0 * m2 * m2) - 1.0) if m2 > 1e-12 else 0.0
+
+    # Self van Hove Gs(r, t) at 4 representative lag times
+    vh_lags = sorted(set(
+        max(1, int(round(f * (max_lag - 1)))) for f in (0.1, 0.3, 0.6, 1.0)
+    ))
+    edges = np.linspace(0.0, r_max, n_bins + 1)
+    r_centers = 0.5 * (edges[:-1] + edges[1:])
+    dr = edges[1] - edges[0]
+    van_hove: Dict[str, np.ndarray] = {}
+    for lag in vh_lags:
+        disp = pos_sel[lag:] - pos_sel[:-lag]
+        dists = np.linalg.norm(disp, axis=-1).ravel()
+        hist, _ = np.histogram(dists, bins=edges, density=False)
+        # Probability density P(r, t) = 4 pi r^2 Gs(r, t) so integral P(r) dr = 1
+        prob = hist / max(1, len(dists)) / dr
+        van_hove[f"{lag * dt_ps:.2f}ps"] = prob
+
+    return {
+        "available": True,
+        "lags_ps": lags_ps,
+        "alpha2": alpha2,
+        "alpha2_max": float(np.max(alpha2)) if len(alpha2) else 0.0,
+        "alpha2_max_t_ps": float(lags_ps[int(np.argmax(alpha2))]) if len(alpha2) else 0.0,
+        "r_A": r_centers,
+        "van_hove_P_r": van_hove,
+    }
+
+
+def compute_sliding_diffusivity(
+    pos_sel: np.ndarray,
+    times_ps: np.ndarray,
+    n_windows: int = 5,
+    fit_frac: Tuple[float, float] = (0.2, 0.7),
+) -> Dict[str, np.ndarray]:
+    """Compute time-windowed MSD & effective diffusivity D_eff(t) along the trajectory."""
+    n_frames = pos_sel.shape[0]
+    win_len = n_frames // n_windows
+    if win_len < 6:
+        return {"t_mid_ps": np.array([]), "D_cm2_per_s": np.array([]), "beta_loglog": np.array([])}
+
+    t_mids, d_vals, betas = [], [], []
+    dt_ps = float(np.median(np.diff(times_ps)))
+    for w in range(n_windows):
+        s = w * win_len
+        e = (w + 1) * win_len if w < n_windows - 1 else n_frames
+        sub_pos = pos_sel[s:e]
+        msd_a, _ = msd_fft_per_atom(sub_pos)
+        msd_tot = np.mean(msd_a, axis=1)
+        lags = np.arange(len(msd_tot), dtype=np.float64) * dt_ps
+        fit = fit_diffusion(lags, msd_tot, msd_atom=msd_a, fit_frac=fit_frac)
+        t_mids.append(0.5 * (times_ps[s] + times_ps[e - 1]))
+        d_vals.append(fit["D_cm2_per_s"])
+        betas.append(fit["beta_loglog"])
+
+    return {
+        "t_mid_ps": np.array(t_mids, dtype=np.float64),
+        "D_cm2_per_s": np.array(d_vals, dtype=np.float64),
+        "beta_loglog": np.array(betas, dtype=np.float64),
+    }
+
+
+def analyze_msd_diffusion(
+    traj: Trajectory,
+    species_list: Sequence[str] = ("Mn", "Li", "Na"),
+    remove_com: bool = True,
+    fit_frac: Tuple[float, float] = (0.2, 0.7),
+    temperature_K: float = 298.0,
+    n_windows: int = 5,
+    unwrapped: Optional[np.ndarray] = None,
+) -> Dict[str, object]:
+    """Run full MSD, diffusivity, sliding-window D(t), NGP, and Nernst-Einstein analysis."""
+    if traj.n_frames < 4:
+        return {
+            "available": False,
+            "reason": f"MSD requires >= 4 frames (got {traj.n_frames}).",
+        }
+
+    pos_u = unwrapped if unwrapped is not None else unwrap_positions(traj, remove_com=remove_com)
+    dt_ps = traj.dt_ps
+    lags_ps = np.arange(traj.n_frames, dtype=np.float64) * dt_ps
+    mean_vol_m3 = float(np.mean(traj.volumes())) * 1e-30
+
+    results: Dict[str, object] = {
+        "available": True,
+        "dt_ps": dt_ps,
+        "n_frames": traj.n_frames,
+        "remove_com": remove_com,
+        "temperature_K": temperature_K,
+        "lags_ps": lags_ps,
+        "species": {},
+    }
+
+    sigma_total_mS_cm = 0.0
+    for sp in species_list:
+        idx = traj.indices(sp)
+        if len(idx) == 0:
+            continue
+        pos_sel = pos_u[:, idx, :]
+        msd_atom, msd_xyz = msd_fft_per_atom(pos_sel)
+        msd_tot = np.mean(msd_atom, axis=1)
+        msd_std = np.std(msd_atom, axis=1, ddof=1) if len(idx) > 1 else np.zeros_like(msd_tot)
+        fit = fit_diffusion(lags_ps, msd_tot, msd_atom=msd_atom, fit_frac=fit_frac)
+
+        # Instantaneous displacement from t=0 per ion (for hopping timeline)
+        disp0 = np.linalg.norm(pos_sel - pos_sel[0:1], axis=-1)  # (T, N_sel)
+
+        # Nernst-Einstein conductivity contribution (mS/cm)
+        z = DEFAULT_CHARGES.get(sp, 1)
+        D_m2_s = max(0.0, fit["D_cm2_per_s"]) * 1e-4 if np.isfinite(fit["D_cm2_per_s"]) else 0.0
+        # sigma (S/m) = N * (z*e)^2 * D / (V * k_B * T); 1 S/m = 10 mS/cm
+        sigma_S_m = (len(idx) * (z * _E_CHARGE) ** 2 * D_m2_s) / (mean_vol_m3 * _K_B * temperature_K)
+        sigma_mS_cm = float(sigma_S_m * 10.0)
+        sigma_total_mS_cm += sigma_mS_cm
+
+        sliding = compute_sliding_diffusivity(pos_sel, traj.times_ps, n_windows=n_windows, fit_frac=fit_frac)
+        ngp = compute_ngp_and_vanhove(pos_sel, dt_ps)
+
+        results["species"][sp] = {
+            "count": int(len(idx)),
+            "charge": int(z),
+            "msd_total_A2": msd_tot,
+            "msd_std_A2": msd_std,
+            "msd_xyz_A2": msd_xyz,
+            "fit": fit,
+            "sigma_NE_mS_cm": sigma_mS_cm,
+            "sliding_D": sliding,
+            "ngp_vanhove": ngp,
+            "disp_from_t0_A": disp0,
+            "times_ps": traj.times_ps,
+        }
+
+    results["sigma_NE_total_mS_cm"] = float(sigma_total_mS_cm)
+    return results

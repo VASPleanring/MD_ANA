@@ -1,10 +1,93 @@
-# MD_ANA
+# MD_ANA — 聚合物/电解质分子动力学后处理与时间演化分析工具
 
-这是一个没什么用的 README。
+针对基于 ASE + MACE 的 21 步压缩/平衡与成品 MD 工作流（`equil21_fast.py` / `accel.py`）设计的模块化后处理与时间演化分析工具，适配含 `Mn` / `Li` / `Na` / `PF6⁻` / 聚合物基体的体系（如 `PSfinal_equilibrated.xyz`）。
 
-## 功能
-- 占位
-- 证明 GitHub 推送正常
+## 核心分析功能
 
-## 使用方法
-不需要使用，看一眼就行。
+1. **能量与热力学演化 (`md_ana/energy.py`)**
+   - 直接读取 `equil21_fast.py` 输出的 `timeseries.csv`（或轨迹帧内能量/晶胞信息）。
+   - 计算势能（总能与单原子能）、温度、密度、压力、体积及键守卫最大比值 `bond_max_ratio` 的滑动平均与尾部线性漂移率，辅助判断体系是否收敛。
+2. **Mn / Li 均方位移 (MSD) 与扩散动力学 (`md_ana/msd.py`)**
+   - 支持恒容 NVT 与变胞 NPT 轨迹的分数坐标精确 PBC 解包裹，默认扣除体系质心漂移。
+   - 基于 FFT 的 $O(T\log T)$ 多起点时间平均 MSD 计算，输出总 MSD 与各向分量。
+   - 爱因斯坦关系线性拟合扩散系数 $D$（$\text{\AA}^2/\text{ps}$ 与 $\text{cm}^2/\text{s}$）、逐离子标准误、双对数扩散指数 $\beta = d\ln\text{MSD}/d\ln t$、滑动窗口有效扩散系数 $D_{\text{eff}}(t)$、非高斯参数 $\alpha_2(t)$、自 van Hove 分布 $G_s(r,t)$ 及 Nernst-Einstein 离子电导率估算。
+3. **径向分布函数 (RDF) 与配位数分时段演化 (`md_ana/rdf.py`)**
+   - 精确最小镜像（MIC）计算 `Mn-O`、`Mn-F`、`Mn-N`、`Li-O`、`Li-F`、`Li-N`、`Li-Li`、`Mn-Li` 等原子对的 $g(r)$ 与积分配位数 $CN(r)$。
+   - 自动识别第一峰位 $r_{\text{peak}}$、第一谷位 $r_{\min}$ 及第一配位壳层配位数，并按时间分段输出 $g(r, t)$ 演化曲线。
+4. **Mn / Li 停留时间与溶剂化壳层演化 (`md_ana/residence.py`)**
+   - 计算间歇型 $C_I(t)$ 与连续型 $C_C(t)$（支持 `--grace-frames` 容忍热抖动）配位停留时间自相关函数。
+   - KWW 拉伸指数拟合 $C(t) = \exp(-(t/\tau_{\text{KWW}})^\beta)$，给出平均弛豫时间 $\langle\tau\rangle$、数值积分时间 $\tau_{\text{int}}$、直接驻留时长统计与配体交换速率。
+   - 沿时间追踪 $CN(t)$ 以及溶剂化构型比例演化（SSIP / CIP / AGG）。
+5. **一键输出报告、数据表与出版级图表 (`md_ana/plotting.py`, `md_ana/cli.py`)**
+   - 自动生成 `analysis_report.md`、`summary.json`、`tables/*.csv` 与 `figures/*.png`。
+
+## 目录结构
+
+```text
+MD_ANA/
+├── equil21_fast.py             # 21 步压缩/平衡 MD 工作流 (ASE + MACE)
+├── accel.py                    # 加速计算器与键守卫模块
+├── PSfinal_equilibrated.xyz    # 示例平衡末帧结构 (1477 原子: Mn/Li/Na/PF6/聚合物)
+├── analyze_md.py               # 顶层命令行分析入口
+├── md_ana/                     # 后处理分析核心包
+│   ├── io.py                   # 纯 NumPy extxyz 解析 + ASE .traj 兼容 + NPT PBC 解包裹
+│   ├── energy.py               # 能量与热力学收敛分析
+│   ├── msd.py                  # FFT MSD、扩散系数、D(t)、α2(t) 与 van Hove 分析
+│   ├── rdf.py                  # RDF、积分配位数与分时段演化
+│   ├── residence.py            # 停留时间 C_I(t)/C_C(t)、KWW 拟合与溶剂化构型演化
+│   ├── plotting.py             # 多面板可视化绘图
+│   └── cli.py                  # 命令行与 Markdown/JSON/CSV 报告生成
+└── examples/
+    └── test_synthetic_demo.py  # 基于 PSfinal_equilibrated.xyz 的端到端自检脚本
+```
+
+## 依赖环境
+
+基础分析（含 `.xyz` / `.extxyz` 与 `timeseries.csv`）仅需：
+```bash
+pip install numpy scipy pandas matplotlib
+```
+如需直接读取 ASE `.traj` 文件，可额外安装 `ase`（`equil21_fast.py` 运行环境已自带）。
+
+## 快速使用
+
+### 1. 分析成品多帧轨迹 + `equil21_fast.py` 热力学日志
+```bash
+python analyze_md.py \
+  --traj production.xyz \
+  --timeseries 21step_out/timeseries.csv \
+  --dt-frame-ps 1.0 \
+  --species Mn,Li,Na \
+  --outdir md_analysis_out
+```
+
+### 2. 直接分析 `equil21_fast.py` 输出目录（自动读取 `step_*.xyz` 与 `timeseries.csv`）
+```bash
+python analyze_md.py --traj 21step_out --outdir md_analysis_out
+```
+
+### 3. 对单帧结构做配位壳层与 RDF 静态表征（示例）
+```bash
+python analyze_md.py --traj PSfinal_equilibrated.xyz --outdir single_frame_out
+```
+
+### 4. 运行端到端自检测试
+```bash
+python examples/test_synthetic_demo.py
+```
+
+## 常用参数说明
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--traj` | 必填 | 轨迹文件（`.xyz`/`.extxyz`/`.traj`）或 `equil21_fast.py` 输出目录 |
+| `--timeseries` | `None` | `equil21_fast.py` 生成的 `timeseries.csv` 路径 |
+| `--dt-frame-ps` | `1.0` | 相邻轨迹帧的时间间隔（ps，轨迹含时间戳时自动优先读取） |
+| `--species` | `Mn,Li,Na` | 计算 MSD 与扩散系数的目标物种 |
+| `--rdf-pairs` | `Mn-O,Mn-F,...` | 自定义 RDF 原子对 |
+| `--residence-pairs` | `Mn-O,Mn-F,Mn-N,Li-O,Li-F,Li-N` | 停留时间分析的配位对 |
+| `--cutoffs` | 自动取 RDF 第一谷 | 手动覆盖配位截断半径，如 `Mn-O:2.75,Li-O:2.65` |
+| `--msd-fit-frac` | `0.2 0.7` | 爱因斯坦关系线性拟合区间比例 |
+| `--grace-frames` | `1` | 连续停留时间允许短暂断开的帧数（过滤热振动） |
+| `--time-blocks` | `4` | RDF 分时段演化的时间块数 |
+| `--msd-windows` | `5` | 滑动窗口有效扩散系数 $D(t)$ 的窗口数 |

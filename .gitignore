@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+md_analysis_out/
+single_frame_out/
+.warp_cache/
