@@ -216,8 +216,9 @@ echo "控制台日志 : $CONSOLE_LOG_ABS"
 echo "========================================================================"
 
 if [ "$BACKGROUND" = "1" ]; then
-    ( run_pipeline ) < /dev/null > "$CONSOLE_LOG_ABS" 2>&1 &
+    ( trap '' HUP; run_pipeline ) < /dev/null > "$CONSOLE_LOG_ABS" 2>&1 &
     PID=$!
+    disown "$PID" 2>/dev/null || true
     echo "$PID" > "${OUTDIR_ABS}/run.pid"
     echo "[已后台启动] PID=$PID (已保存至 ${OUTDIR_ABS}/run.pid)"
     echo "查看日志: tail -f ${CONSOLE_LOG_ABS}"
