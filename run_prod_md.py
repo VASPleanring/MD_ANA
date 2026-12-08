@@ -205,7 +205,7 @@ def main(argv=None) -> int:
 
     def observer():
         k = dyn.nsteps
-        if k % dump_n == 0 or k == nsteps:
+        if k > 0 and (k % dump_n == 0 or k == nsteps):
             _dump_frame(k)
         if k % log_n == 0 or k == nsteps:
             t_ps = k * args.dt * 1e-3
