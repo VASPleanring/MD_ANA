@@ -307,6 +307,42 @@ def load_ase_trajectory(
     )
 
 
+
+def load_prod_npz(
+    prod_dir: str,
+    start: int = 0,
+    stop: Optional[int] = None,
+    stride: int = 1,
+) -> Trajectory:
+    """Load unwrapped production trajectory chunks (meta.json + chunk_*.npz) written by equil21_fast.py v2."""
+    meta_path = os.path.join(prod_dir, "meta.json")
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    chunks = sorted(
+        [f for f in os.listdir(prod_dir) if re.match(r"^chunk_\d+\.npz$", f)]
+    )
+    if not chunks:
+        raise FileNotFoundError(f"No chunk_*.npz files found in {prod_dir}")
+    pos_list, cell_list, t_list = [], [], []
+    for cf in chunks:
+        z = np.load(os.path.join(prod_dir, cf))
+        pos_list.append(z["pos"].astype(np.float64))
+        cell_list.append(z["cell"].astype(np.float64))
+        t_list.append(z["t_rel_ps"].astype(np.float64) if "t_rel_ps" in z else z["t_ps"].astype(np.float64))
+    pos = np.concatenate(pos_list, axis=0)[start:stop:stride]
+    cells = np.concatenate(cell_list, axis=0)[start:stop:stride]
+    times = np.concatenate(t_list, axis=0)[start:stop:stride]
+    species = np.array(meta["symbols"], dtype="U8")
+    return Trajectory(
+        species=species,
+        positions=pos,
+        cells=cells,
+        times_ps=times,
+        pbc=np.array([True, True, True], dtype=bool),
+        metadata={"source": os.path.abspath(prod_dir), "format": "equil21_v2_npz", "unwrapped": True, "meta": meta},
+    )
+
+
 def load_trajectory(
     path: str,
     dt_frame_ps: float = 1.0,
@@ -317,6 +353,8 @@ def load_trajectory(
 ) -> Trajectory:
     """Auto-dispatch trajectory loader for .xyz/.extxyz, .traj, or equil21_fast.py directory."""
     if os.path.isdir(path):
+        if os.path.isfile(os.path.join(path, "meta.json")) and any(re.match(r"^chunk_\d+\.npz$", f) for f in os.listdir(path)):
+            return load_prod_npz(path, start=start, stop=stop, stride=stride)
         # Load step_XX.xyz or step_XX.traj from an equil21_fast.py output directory
         xyz_steps = sorted(
             [f for f in os.listdir(path) if re.match(r"^step_\d+\.xyz$", f)]
