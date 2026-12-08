@@ -40,29 +40,112 @@ SOFT_ONSET_FRAC = 0.5  # 软势开始作用的位置: rt_soft = d0·(1 + SOFT_ON
 # ============================================================================
 # 1. 计算器工厂
 # ============================================================================
-def load_base_calculator(engine, model, head=None, dtype="float32", skin=0.5, prefer_cueq=True):
+def build_gpu_d3(d3_conf, device="cuda"):
+    """根据 d3_conf 构建 GPU DFT-D3(BJ) 引擎 (d3_gpu.GPUD3, 应变感知 Verlet skin)。"""
+    if not d3_conf:
+        return None
+    backend = d3_conf.get("backend", "auto")
+    if backend in ("auto", "nvalchemi"):
+        try:
+            from d3_gpu import GPUD3
+            d3 = GPUD3(
+                cutoff=float(d3_conf.get("cutoff", 15.0)),
+                smooth_width=float(d3_conf.get("smooth", 2.0)),
+                skin=float(d3_conf.get("skin", 1.0)),
+                xc_params=d3_conf.get("params"),
+                device=device,
+                profile=False,
+            )
+            log.info("[D3] 已启用 GPUD3 (Warp GPU 内核, rc=%.1f Å, smooth=%.1f Å, skin=%.1f Å)",
+                     d3.rc, d3.width, d3.skin)
+            return d3
+        except Exception as e:  # noqa: BLE001
+            log.warning("[D3] GPUD3 初始化失败 (%s: %s), 尝试回退 torch-dftd", type(e).__name__, e)
+            if backend == "nvalchemi":
+                raise
+    # 回退 torch-dftd
+    try:
+        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
+        calc = TorchDFTD3Calculator(
+            atoms=None, device=device, damping="bj", xc="pbe",
+            cutoff=float(d3_conf.get("cutoff", 15.0)),
+        )
+        log.info("[D3] 已回退 TorchDFTD3Calculator (rc=%.1f Å)", float(d3_conf.get("cutoff", 15.0)))
+        return calc
+    except Exception as e:  # noqa: BLE001
+        log.warning("[D3] torch-dftd 回退也失败 (%s: %s), 将不叠加 D3", type(e).__name__, e)
+        return None
+
+
+class MaceD3Calculator(Calculator):
+    """将任意基础 MACE 计算器与 GPUD3 / D3Calculator 合并为单一 ASE 计算器 (支持 stress_interval)。"""
+
+    def __init__(self, mace_calc, d3_obj, stress_interval=1):
+        super().__init__()
+        self.mace_calc = mace_calc
+        self.d3_obj = d3_obj
+        self.stress_interval = max(1, int(stress_interval))
+        self._step_cnt = 0
+        self._last_stress = None
+        props = ["energy", "free_energy", "forces"]
+        if supports_stress(mace_calc):
+            props.append("stress")
+        self.implemented_properties = props
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        need_s = ("stress" in properties) and ("stress" in self.implemented_properties) and any(atoms.pbc)
+        eval_s = need_s and (self._last_stress is None or (self._step_cnt % self.stress_interval == 0))
+        self._step_cnt += 1
+
+        e_m = float(self.mace_calc.get_potential_energy(atoms))
+        f_m = np.array(self.mace_calc.get_forces(atoms), dtype=float)
+        s_m = np.array(self.mace_calc.get_stress(atoms), dtype=float) if eval_s else None
+
+        if hasattr(self.d3_obj, "compute_torch"):
+            e_d, f_d, s_d_mat = self.d3_obj(
+                atoms.positions, atoms.numbers, atoms.cell.array, atoms.pbc, compute_stress=eval_s
+            )
+            s_d = (np.array([s_d_mat[0, 0], s_d_mat[1, 1], s_d_mat[2, 2],
+                             s_d_mat[1, 2], s_d_mat[0, 2], s_d_mat[0, 1]], dtype=float)
+                   if s_d_mat is not None else None)
+        else:
+            e_d = float(self.d3_obj.get_potential_energy(atoms))
+            f_d = np.array(self.d3_obj.get_forces(atoms), dtype=float)
+            s_d = np.array(self.d3_obj.get_stress(atoms), dtype=float) if eval_s else None
+
+        res = {"energy": e_m + float(e_d), "free_energy": e_m + float(e_d), "forces": f_m + f_d}
+        if need_s:
+            if eval_s and s_m is not None:
+                self._last_stress = s_m + (s_d if s_d is not None else 0.0)
+            if self._last_stress is not None:
+                res["stress"] = self._last_stress.copy()
+        self.results = res
+
+
+def load_base_calculator(engine, model, head=None, dtype="float32", skin=0.5,
+                         prefer_cueq=True, d3_conf=None, device="cuda", stress_interval=1):
     """返回 (calc, kind), kind ∈ {"fast", "standard", "emt"}。
 
     engine="fast"     优先 mace_gpu_calc.FastMACECalculator (cueq -> e3nn 逐级回退);
-                      导入或全部后端初始化失败时回退到标准 MACECalculator (并告警)。
-    engine="standard" 直接使用标准 MACECalculator。
-    engine="emt"      EMT, 仅用于流程机械性自检, 不能用于生产。
-    注意: 调用前需已设置 CUDA_VISIBLE_DEVICES (本函数内部才导入 torch/mace)。
+                      当提供 d3_conf 时自动叠加 d3_gpu.GPUD3 (优先内嵌进 FastMACECalculator,
+                      不兼容时自动用 MaceD3Calculator 合并)。
     """
     if engine == "emt":
         log.info("[后端] EMT (仅流程自检, 不能用于生产)")
         return EMT(), "emt"
     if not os.path.isfile(model):
         raise FileNotFoundError(f"MACE 模型不存在: {model} (请检查 --model; 或用 --engine emt 做流程自检)")
+    d3_obj = build_gpu_d3(d3_conf, device=device) if d3_conf else None
     if engine == "fast":
-        calc = _try_fast(model, head, dtype, skin, prefer_cueq)
+        calc = _try_fast(model, head, dtype, skin, prefer_cueq, d3_obj=d3_obj, stress_interval=stress_interval)
         if calc is not None:
             return calc, "fast"
         log.warning("FastMACECalculator 不可用, 回退到标准 MACECalculator (速度会下降)")
-    return load_standard_calculator(model, head, dtype), "standard"
+    return load_standard_calculator(model, head, dtype, d3_obj=d3_obj, device=device, stress_interval=stress_interval), "standard"
 
 
-def _try_fast(model, head, dtype, skin, prefer_cueq):
+def _try_fast(model, head, dtype, skin, prefer_cueq, d3_obj=None, stress_interval=1):
     try:
         from mace_gpu_calc import FastMACECalculator
     except Exception as e:  # noqa: BLE001
@@ -70,31 +153,51 @@ def _try_fast(model, head, dtype, skin, prefer_cueq):
         return None
     backends = ["cueq", "e3nn"] if prefer_cueq else ["e3nn"]
     for be in backends:
+        # 优先尝试直接把 GPUD3 传给 FastMACECalculator (单次 GPU 前向内完成 MACE + D3)
+        if d3_obj is not None and hasattr(d3_obj, "compute_torch"):
+            try:
+                calc = FastMACECalculator(model, dtype=dtype, enable_cueq=(be == "cueq"),
+                                          head=head, skin=skin, d3=d3_obj, profile=False)
+                log.info("[后端] FastMACECalculator (%s + 内嵌 GPUD3, %s, skin=%.2f Å)", be, dtype, skin)
+                return calc
+            except Exception as e:  # noqa: BLE001
+                log.debug("FastMACECalculator 直接内嵌 GPUD3 失败 (%s), 改用 MaceD3Calculator 组合", e)
         try:
             calc = FastMACECalculator(model, dtype=dtype, enable_cueq=(be == "cueq"),
                                       head=head, skin=skin, d3=None, profile=False)
-            log.info("[后端] FastMACECalculator (%s, %s, skin=%.2f Å)", be, dtype, skin)
+            if d3_obj is not None:
+                calc = MaceD3Calculator(calc, d3_obj, stress_interval=stress_interval)
+                log.info("[后端] FastMACECalculator (%s + GPUD3 组合, %s, skin=%.2f Å)", be, dtype, skin)
+            else:
+                log.info("[后端] FastMACECalculator (%s, %s, skin=%.2f Å)", be, dtype, skin)
             return calc
         except Exception as e:  # noqa: BLE001
             log.warning("FastMACE 后端 %s 初始化失败: %s: %s", be, type(e).__name__, e)
     return None
 
 
-def load_standard_calculator(model, head=None, dtype="float32"):
+def load_standard_calculator(model, head=None, dtype="float32", d3_conf=None, d3_obj=None,
+                             device="cuda", stress_interval=1):
     from mace.calculators import MACECalculator  # 延迟导入: 需先设置 CUDA_VISIBLE_DEVICES
-    kw = dict(model_paths=model, device="cuda", default_dtype=dtype)
+    kw = dict(model_paths=model, device=device, default_dtype=dtype)
     if head:
         kw["head"] = head
+    if d3_obj is None and d3_conf is not None:
+        d3_obj = build_gpu_d3(d3_conf, device=device)
+    calc = None
     # 若已安装 cuequivariance_ops_torch，即使缺少 nvalchemiops 也可开启 CuEq GPU 加速
     try:
         import cuequivariance_ops_torch  # noqa: F401
         calc = MACECalculator(**kw, enable_cueq=True)
-        log.info("[后端] MACECalculator (标准 + CuEq 加速, %s)", dtype)
-        return calc
+        log.info("[后端] MACECalculator (标准 + CuEq 加速%s, %s)", " + GPUD3" if d3_obj else "", dtype)
     except Exception as e:  # noqa: BLE001
         log.debug("标准 MACECalculator 未启用 CuEq: %s: %s", type(e).__name__, e)
-    log.info("[后端] MACECalculator (标准, %s)", dtype)
-    return MACECalculator(**kw)
+    if calc is None:
+        log.info("[后端] MACECalculator (标准%s, %s)", " + GPUD3" if d3_obj else "", dtype)
+        calc = MACECalculator(**kw)
+    if d3_obj is not None:
+        calc = MaceD3Calculator(calc, d3_obj, stress_interval=stress_interval)
+    return calc
 
 
 def supports_stress(calc):
@@ -103,7 +206,8 @@ def supports_stress(calc):
 
 def _model_zs(calc):
     """尽力读取 MACE 模型支持的原子序数表 (兼容多种内部结构); 失败返回 None。"""
-    cands = [calc, getattr(calc, "model", None), getattr(getattr(calc, "model", None), "model", None)]
+    inner = getattr(calc, "mace_calc", calc)
+    cands = [calc, inner, getattr(inner, "model", None), getattr(getattr(inner, "model", None), "model", None)]
     models = getattr(calc, "models", None)
     if models:
         cands.append(models[0])

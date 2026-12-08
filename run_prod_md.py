@@ -62,6 +62,10 @@ def parse_args(argv=None):
     p.add_argument("--dtype", default="float32", choices=["float32", "float64"])
     p.add_argument("--engine", default="fast", choices=["fast", "standard", "emt"])
     p.add_argument("--skin", type=float, default=0.5)
+    p.add_argument("--d3", default="auto", choices=["auto", "on", "off"], help="GPU DFT-D3(BJ): auto=PBE 类 head 自动叠加 GPUD3; off=关闭")
+    p.add_argument("--d3-cutoff", type=float, default=15.0, help="GPUD3 截断半径 (Å)")
+    p.add_argument("--d3-smooth", type=float, default=2.0, help="GPUD3 平滑宽度 (Å)")
+    p.add_argument("--d3-skin", type=float, default=1.0, help="GPUD3 Verlet skin (Å)")
     p.add_argument("--no-bonds", action="store_true", help="关闭 bonds.json 键守卫")
     p.add_argument("--reinit-vel", action="store_true", help="重新按 Maxwell-Boltzmann 分布初始化速度")
     p.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES")
@@ -72,6 +76,18 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    import ctypes, site
+    for _sp in site.getsitepackages():
+        for _rel in ("nvidia/cublas/lib", "cuequivariance_ops/lib"):
+            _d = os.path.join(_sp, _rel)
+            if os.path.isdir(_d):
+                for _so in ("libcublasLt.so.12", "libcublas.so.12"):
+                    _fp = os.path.join(_d, _so)
+                    if os.path.isfile(_fp):
+                        try:
+                            ctypes.CDLL(_fp, mode=ctypes.RTLD_GLOBAL)
+                        except OSError:
+                            pass
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[k] = str(args.threads)
@@ -111,7 +127,15 @@ def main(argv=None) -> int:
     log.info("[prod] 输入结构: %s (%d 原子, cell=%s Å)", in_path, len(atoms), [round(float(x), 3) for x in atoms.cell.lengths()])
 
     head = None if (args.head is None or str(args.head).lower() in ("none", "")) else args.head
-    base_calc, kind = accel.load_base_calculator(args.engine, args.model, head, args.dtype, args.skin)
+    # 自动解析 D3 配置 (与 equil21_fast.py 一致)
+    d3_conf = None
+    h_low = (head or "").lower()
+    if args.d3 == "on" or (args.d3 == "auto" and args.engine != "emt"
+                           and not any(t in h_low for t in ("omol", "wb97", "spice", "mp2", "ccsd", "r2scan"))):
+        d3_conf = dict(cutoff=args.d3_cutoff, smooth=args.d3_smooth, skin=args.d3_skin,
+                       params=dict(s6=1.0, a1=0.4289, s8=0.7875, a2=4.4407), backend="auto")
+    base_calc, kind = accel.load_base_calculator(
+        args.engine, args.model, head, args.dtype, args.skin, d3_conf=d3_conf, device="cuda")
     log.info("[prod] 后端: %s | 系综: %s | T=%.1f K | 时长: %.1f ps | 写帧间隔: %.3f ps",
              kind, args.ensemble, args.temp, args.duration_ps, args.dump_ps)
 

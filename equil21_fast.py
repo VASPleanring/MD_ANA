@@ -537,7 +537,7 @@ class Ctx:
             if self.has_v2_accel:
                 self.std_calc = accel.ModelCalculator(self.std_engines(), "standard")
             else:
-                self.std_calc = accel.load_standard_calculator(self.args.model, _head(self.args), self.args.dtype)
+                self.std_calc = accel.load_standard_calculator(self.args.model, _head(self.args), self.args.dtype, d3_conf=self.d3_conf, device=self.args.device, stress_interval=self.args.stress_interval)
         return self.std_calc
 
     def set_bonds(self, rows):
@@ -778,11 +778,11 @@ def init_backends(ctx, atoms, force_standard=False):
         if engine == "toy":
             engine = "emt"
         calc, kind = accel.load_base_calculator(
-            engine, a.model, _head(a), a.dtype, a.skin, prefer_cueq=(a.cueq == "on"))
+            engine, a.model, _head(a), a.dtype, a.skin, prefer_cueq=(a.cueq == "on"),
+            d3_conf=ctx.d3_conf, device=a.device, stress_interval=a.stress_interval)
         ctx.eng_main, ctx.kind_nvt, ctx.base_nvt = calc, kind, calc
-        ctx.engine_info = {"accel_api": "v1", "kind": kind, "cueq": a.cueq, "skin": a.skin}
-        if ctx.d3_conf:
-            log.warning("[D3] 当前 accel.py 为 v1 接口, 暂不包含内建 D3 叠加 (如需 D3 请放入 v2 accel.py)")
+        ctx.engine_info = {"accel_api": "v1+gpud3", "kind": kind, "cueq": a.cueq,
+                           "skin": a.skin, "d3": d3_summary(ctx.d3_conf)}
     log.info("[后端] NVT/最小化: %s | 信息: %s", ctx.kind_nvt, json.dumps(ctx.engine_info, ensure_ascii=False))
 
 
