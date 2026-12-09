@@ -640,7 +640,7 @@ def parse_args(argv=None):
     p.add_argument("--efield-skip-frac", type=float, default=0.10, help="电场漂移速度线性拟合跳过前段瞬态的比例 (默认 0.10)")
     p.add_argument("--extract-clusters", default="Mn:5.0,Li:5.0", help="按 PBC 最小镜像抓取中心元素周围局域结构 (格式 'Mn:5.0,Li:5.0'; 传 'none' 关闭)")
     p.add_argument("--cluster-frames", default="last", help="抓取局域结构的帧选择: last | first | first,last | 逗号分隔帧号")
-    p.add_argument("--cluster-whole-mol-max", type=int, default=0, help="若 >0, 保持原子数 ≤ 该值的小分子(如 PF6-/EC/DMC)完整不被截断 (0=严格球形截断)")
+    p.add_argument("--cluster-whole-mol-max", type=int, default=30, help="默认 30: 保持原子数 ≤ 30 的分子(PF6-/EC/DMC/EMC/小螯合剂)100%完整并 BFS 解包裹，大分子补全环与官能团; -1=全部大分子完整; 0=严格球形原子截断")
     return p.parse_args(argv)
 
 

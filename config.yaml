@@ -117,4 +117,4 @@ local_clusters:
     Mn: 5.0
     Li: 5.0
   frames: "last"                       # 抓取帧: "last"(末帧) | "first" | "first,last" | 帧索引如 "0,500,-1"
-  whole_small_mol_max_atoms: 0         # 0=严格球形截断; 若设 30 则对 ≤30 原子的游离小分子(PF6-/EC/DMC)保持完整不断键
+  whole_small_mol_max_atoms: 30        # 默认 30: ≤30 原子分子(PF6-/EC/DMC/EMC/小螯合剂)100%完整并 BFS 解包裹，大分子补全环与官能团; -1=全部完整; 0=严格球形截断

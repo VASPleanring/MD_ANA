@@ -112,7 +112,7 @@ def _build_analyze_cmd(
         cmd += [
             "--extract-clusters", spec,
             "--cluster-frames", str(cc.get("frames", "last")),
-            "--cluster-whole-mol-max", str(cc.get("whole_small_mol_max_atoms", 0)),
+            "--cluster-whole-mol-max", str(cc.get("whole_small_mol_max_atoms", 30)),
         ]
     else:
         cmd += ["--extract-clusters", "none"]

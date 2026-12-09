@@ -51,7 +51,7 @@ bash /home03/alywin/CMC_XYZ_build/MD_ANA-main/run_equil21_fast.sh my_case.yaml -
    - KWW 拉伸指数拟合 $C(t) = \exp(-(t/\tau_{\text{KWW}})^\beta)$，给出平均弛豫时间 $\langle\tau\rangle$、数值积分时间 $\tau_{\text{int}}$、直接驻留时长统计与配体交换速率。
    - 沿时间追踪 $CN(t)$ 以及溶剂化构型比例演化（SSIP / CIP / AGG）。
 5. **PBC 局域溶剂化结构抓取 (`md_ana/clusters.py`)**
-   - 考虑三维周期性边界条件（最小镜像 MIC），默认抓取全部 `Mn` 周围 `5.0 Å` 与全部 `Li` 周围 `5.0 Å` 的局域团簇，以中心离子为原点居中导出到 `<outdir>/local_clusters/`（含 `clusters_summary.csv` 清单），中心元素、截断半径、抓取帧与小分子完整性选项均可在 `config.yaml` 的 `local_clusters` 区块统一配置。
+   - 考虑三维周期性边界条件（最小镜像 MIC），默认抓取全部 `Mn` 周围 `5.0 Å` 与全部 `Li` 周围 `5.0 Å` 的局域团簇，默认开启完整分子提取（`whole_small_mol_max_atoms: 30`，≤30 原子分子如 `PF6-`/碳酸酯/小螯合剂 100% 完整并经共价键 BFS 解包裹不断键，高分子自动补全接触环与配位官能团；设 `-1` 可提取全部大分子），统一导出到 `<outdir>/local_clusters/`（含 `clusters_summary.csv` 清单）。
 6. **一键输出报告、数据表与出版级图表 (`md_ana/plotting.py`, `md_ana/cli.py`)**
    - 自动生成 `analysis_report.md`、`summary.json`、`tables/*.csv` 与 `figures/*.png`。
 
