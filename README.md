@@ -142,14 +142,40 @@ python diagnose_dir.py /path/to/21step_out --out diagnostic_feedback.txt
 | `--msd-windows` | `5` | 滑动窗口有效扩散系数 $D(t)$ 的窗口数 |
 
 
-### 7. 外加恒定电场非平衡分子动力学（`run_efield_md.py`）与漂移/迁移率分析
-```bash
-python run_efield_md.py \
-  --equil-dir /path/to/21step_out \
-  --outdir efield_1V_500ps \
-  --voltage-V 1.0 --axis -z \
-  --charge-mode neutral --charge-scale 1.0 \
-  --temp 298 --duration-ps 500 --dump-ps 0.5 --gpu 0
-```
-- **电荷分配**：默认 `--charge-mode neutral`（方案 A）给 `Li:+1, Na:+1, Mn:+2` 赋正电荷，并基于共价拓扑自动识别 `PF6-`、羧酸根 `-COO-`、膦酸/磷酸根 `-POx-` 等阴离子基团保持严格电中性（$\sum q_i = 0$）；可通过 `--charge-scale 0.8` 启用有效电荷缩放因子近似电子极化屏蔽。
-- **自动后处理**：跑完后直接运行 `python analyze_md.py --traj efield_1V_500ps/efield_traj.extxyz --outdir efield_1V_500ps/analysis`，脚本会自动读取同目录 `efield_meta.json`，生成 `07_efield_drift_mobility.png`、`tables/efield_drift.csv` 并在 `res.out` 中汇报各物种的漂移位移 $\langle\Delta r_\parallel(t)\rangle$、漂移速度 $v_d$、电泳迁移率 $\mu$ 与信噪比 SNR。
+### 7. 外加恒定电场非平衡分子动力学（`run_efield_md.py`）的物理方案
+
+在机器学习势（MACE + GPUD3）框架下施加外电场（NEMD），核心封装在 `run_efield_md.py` 的 `ElectricFieldCalculator` 中，物理设计如下：
+
+1. **电场强度与方向定义**
+   - 支持通过模拟盒轴向电势差 `--voltage-V`（默认 `1.0 V`，自动按 $E = V / L_{\text{axis}}$ 换算为 V/Å；如 $L_z \approx 26.24\text{ Å}$ 时 $|E| \approx 0.0381\text{ V/Å} = 3.81\text{ MV/cm}$）或直接通过 `--efield`（V/Å）指定匀强场强。
+   - 默认方向 `--axis=-z`（自上而下，正离子顺电场向 $-z$ 漂移）；支持 `--ramp-ps`（默认 `20 ps`）从 `0` 线性爬坡加载至目标场强，避免 $t=0$ 阶跃冲击。
+
+2. **电荷分配方案（方案 A 为默认）**
+   - **方案 A（`--charge-mode neutral`，推荐默认）**：给阳离子赋形式电荷（默认 `Li:+1, Na:+1, Mn:+2`），并基于共价半径拓扑自动识别体系中的游离阴离子（`PF6-`、`BF4-`、`FSI-`、`TFSI-` 等）及聚合物/螯合剂去质子化基团（`-COO-`、`-POx-`、`-SOx-`），严格保证体系总电荷 $\sum_i q_i = 0$。多原子阴离子/基团内部按**原子质量加权**分配电荷，使团簇各原子获得相同加速度，避免在共价键上引入虚假内部拉伸应力。
+   - **电荷缩放因子（`--charge-scale`）**：默认 `1.0`；可设为 `0.8` 等有效电荷缩放系数以近似凝聚态电解质中的电子极化屏蔽效应。
+   - **方案 B（`--charge-mode cations_balanced`，备选）**：仅给阳离子赋电，依靠下述净外力零化抵消质心漂移。
+
+3. **力项处理（PBC 安全 + 零质心加速）**
+   - 在基础势函数（`FastMACE + GPUD3 + BondGuard`）的原子受力 $\mathbf{F}_i^{\text{base}}$ 之上，叠加匀强静电力：
+     $$\mathbf{F}_i^{\text{tot}} = \mathbf{F}_i^{\text{base}} + \mathbf{F}_i^{\text{ext}}, \qquad \mathbf{F}_i^{\text{ext}} = q_i \mathbf{E}(t) - \frac{m_i}{M_{\text{tot}}} \sum_j q_j \mathbf{E}(t)$$
+   - ASE 单位制中 $1\text{ e} \times 1\text{ V/Å} = 1\text{ eV/Å}$，无需额外换算因子。
+   - 第二项为质量加权净外力零化兜底，确保每一步严格满足 $\sum_i \mathbf{F}_i^{\text{ext}} = \mathbf{0}$（即使在浮点误差或方案 B 下也不会引起整个模拟盒质心加速漂移）。
+
+4. **能量项与外力做功处理（周期性边界条件约束）**
+   - **势能项不叠加 $-q_i \mathbf{E}\cdot\mathbf{r}_i$**：在三维周期性边界条件（3D PBC）下，原子坐标 $\mathbf{r}_i$ 跨越盒子边界折叠会产生 $\pm q_i E L$ 的非物理势能跳变，外匀强电场在 3D PBC 环面上本身是非保守外力场。因此 `ElectricFieldCalculator` 保持输出势能 `energy = E_base`（纯 MACE + GPUD3 体系内能，不含虚假边界跳变，可直接用于能量平稳性监测）。
+   - **外力做功单独路径积分记录**：每步沿最小镜像解包裹位移 $d\mathbf{r}_i^{\text{mic}}$ 累积外电场做功 $W_{\text{ext}}(t) = \sum \mathbf{F}_i^{\text{ext}} \cdot d\mathbf{r}_i^{\text{mic}}$，记录在 `efield_timeseries.csv` 的 `W_ext_eV` 列中；由此产生的焦耳热由低阻尼 Langevin NVT 控温器（推荐 `--friction 0.002~0.005 /fs`，既能及时散热又不过度阻尼离子漂移）耗散。
+
+5. **快速调用与自动漂移/迁移率分析**
+   ```bash
+   # 推荐通过全局 config.yaml 启动（stages.efield: true）
+   bash /path/to/MD_ANA-main/run_equil21_fast.sh efield_1V.yaml
+
+   # 或单独运行
+   python run_efield_md.py \
+     --equil-dir /path/to/21step_out \
+     --outdir efield_1V_500ps \
+     --voltage-V 1.0 --axis=-z --ramp-ps 20 \
+     --charge-mode neutral --charge-scale 1.0 \
+     --temp 298 --duration-ps 500 --dump-ps 0.5 --friction 0.002 --gpu 0
+   ```
+   跑完后直接运行 `analyze_md.py` 会自动读取 `efield_meta.json`，生成 `07_efield_drift_mobility.png`、`tables/efield_drift.csv` 并在 `res.out` 中汇报各物种漂移位移 $\langle\Delta r_\parallel(t)\rangle$、漂移速度 $v_d$、电泳迁移率 $\mu = v_d / E$ 与信噪比 SNR。
