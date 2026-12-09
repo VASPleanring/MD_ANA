@@ -784,3 +784,115 @@ def plot_chelator_mn_locking(
     fig.savefig(outpath)
     plt.close(fig)
     return outpath
+
+
+def plot_efield_drift_mobility(
+    efield_res: Dict[str, object],
+    outpath: str,
+) -> Optional[str]:
+    """2x2 Electric-Field NEMD Drift & Electrophoretic Mobility figure."""
+    if not efield_res.get("available") or not efield_res.get("species"):
+        return None
+
+    times = efield_res["times_ps"]
+    axis_str = str(efield_res.get("axis", "-z"))
+    e_mag = float(efield_res.get("efield_mag_V_per_A", 0.0))
+    v_eff = float(efield_res.get("voltage_V", 0.0))
+    t_fit_start = float(efield_res.get("t_fit_start_ps", 0.0))
+    species = efield_res["species"]
+
+    fig, axes = plt.subplots(2, 2, figsize=(12.2, 8.6))
+    ax_drift, ax_aniso, ax_dist, ax_mu = axes.ravel()
+
+    color_map = dict(SPECIES_COLORS)
+    color_map.update({
+        "Chelator COM": "#8C564B",
+        "PF6- COM": "#9467BD",
+    })
+
+    # (a) Mean drift along field direction <Δr∥(t)> with ±SEM and linear fit
+    if t_fit_start > 0.0:
+        ax_drift.axvspan(0.0, t_fit_start, color="gray", alpha=0.10, label=f"Transient skip (0-{t_fit_start:.0f} ps)")
+    for sp, d in species.items():
+        col = color_map.get(sp, "#333333")
+        y = d["mean_parallel_A"]
+        sem = d["sem_parallel_A"]
+        ax_drift.plot(times, y, color=col, lw=1.9,
+                      label=f"{sp} (N={d['count']}, v={d['v_drift_A_per_ps']:+.2e} Å/ps)")
+        if np.any(sem > 0):
+            ax_drift.fill_between(times, y - sem, y + sem, color=col, alpha=0.15)
+        fit_mask = times >= d["fit_t_start_ps"]
+        if np.any(fit_mask):
+            t_f = times[fit_mask]
+            y_fit = d["v_drift_A_per_ps"] * t_f + d["fit_intercept_A"]
+            ax_drift.plot(t_f, y_fit, color=col, ls="--", lw=1.2, alpha=0.85)
+
+    ax_drift.axhline(0.0, color="black", lw=0.8, alpha=0.5)
+    ax_drift.set_title(f"(a) Field-Axis Mean Drift <Δr∥(t)> (E={e_mag:.4f} V/Å, V={v_eff:.2f} V, {axis_str})")
+    ax_drift.set_xlabel("Time (ps)")
+    ax_drift.set_ylabel(f"Mean Drift Along {axis_str} (Å)")
+    ax_drift.grid(True, ls="--", alpha=0.3)
+    ax_drift.legend(frameon=False, fontsize=7.6, loc="best")
+
+    # (b) Field-parallel vs transverse RMSD (anisotropy check)
+    for sp in ("Mn", "Li", "Na"):
+        if sp not in species:
+            continue
+        d = species[sp]
+        col = color_map.get(sp, "#333333")
+        ax_aniso.plot(times, d["rmsd_parallel_A"], color=col, ls="-", lw=1.9, label=f"{sp} RMSD∥")
+        ax_aniso.plot(times, d["rmsd_perp_A"], color=col, ls=":", lw=1.6, alpha=0.85, label=f"{sp} RMSD⊥")
+    ax_aniso.set_title("(b) Parallel (∥E) vs Transverse (⊥E) RMSD Anisotropy")
+    ax_aniso.set_xlabel("Time (ps)")
+    ax_aniso.set_ylabel("RMSD (Å)")
+    ax_aniso.set_ylim(bottom=0.0)
+    ax_aniso.grid(True, ls="--", alpha=0.3)
+    ax_aniso.legend(frameon=False, fontsize=7.8, ncol=2)
+
+    # (c) Per-ion final drift distribution at t = T
+    ion_keys = [sp for sp in ("Mn", "Li", "Na", "Chelator COM", "PF6- COM") if sp in species]
+    rng = np.random.default_rng(42)
+    for xi, sp in enumerate(ion_keys):
+        d = species[sp]
+        vals = d["per_ion_final_parallel_A"]
+        col = color_map.get(sp, "#333333")
+        jitter = rng.uniform(-0.18, 0.18, size=len(vals)) if len(vals) > 1 else np.array([0.0])
+        ax_dist.scatter(np.full(len(vals), xi) + jitter, vals, color=col, alpha=0.72, s=28, edgecolors="white", lw=0.4)
+        ax_dist.errorbar(
+            xi, d["final_drift_A"], yerr=d["final_drift_sem_A"],
+            fmt="D", color="black", ecolor="black", elinewidth=1.4, capsize=4, markersize=5, zorder=5,
+        )
+    ax_dist.axhline(0.0, color="black", lw=0.8, alpha=0.5)
+    ax_dist.set_xticks(range(len(ion_keys)))
+    ax_dist.set_xticklabels([k.replace(" ", "\n") for k in ion_keys], fontsize=8.5)
+    ax_dist.set_ylabel(f"Final Drift Δr∥(T) Along {axis_str} (Å)")
+    ax_dist.set_title("(c) Per-Ion Final Drift Distribution (Diamond = Mean ± SEM)")
+    ax_dist.grid(True, axis="y", ls="--", alpha=0.3)
+
+    # (d) Electrophoretic mobility μ bar chart with error bars
+    mu_names = ion_keys
+    mu_vals = [species[k]["mobility_cm2_per_Vs"] * 1e6 for k in mu_names]
+    mu_errs = [
+        (species[k]["mobility_err_cm2_per_Vs"] * 1e6 if np.isfinite(species[k]["mobility_err_cm2_per_Vs"]) else 0.0)
+        for k in mu_names
+    ]
+    mu_cols = [color_map.get(k, "#333333") for k in mu_names]
+    xb = np.arange(len(mu_names))
+    bars = ax_mu.bar(xb, mu_vals, yerr=mu_errs, capsize=4, color=mu_cols, alpha=0.86, edgecolor="black", lw=0.7)
+    ax_mu.axhline(0.0, color="black", lw=0.8)
+    for bar, val, err, k in zip(bars, mu_vals, mu_errs, mu_names):
+        snr = species[k]["snr_slope"]
+        y_txt = val + err + (0.04 * max(1.0, max(abs(v) + e for v, e in zip(mu_vals, mu_errs)))) if val >= 0 else val - err
+        va = "bottom" if val >= 0 else "top"
+        ax_mu.text(bar.get_x() + bar.get_width() / 2.0, y_txt, f"{val:+.2f}\n(SNR={snr:.1f})",
+                   ha="center", va=va, fontsize=7.5)
+    ax_mu.set_xticks(xb)
+    ax_mu.set_xticklabels([k.replace(" ", "\n") for k in mu_names], fontsize=8.5)
+    ax_mu.set_ylabel("Mobility μ (10⁻⁶ cm²/(V·s))")
+    ax_mu.set_title("(d) Electrophoretic Mobility μ = v_d / E")
+    ax_mu.grid(True, axis="y", ls="--", alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(outpath)
+    plt.close(fig)
+    return outpath

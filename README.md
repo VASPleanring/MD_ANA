@@ -108,3 +108,16 @@ python diagnose_dir.py /path/to/21step_out --out diagnostic_feedback.txt
 | `--grace-frames` | `1` | 连续停留时间允许短暂断开的帧数（过滤热振动） |
 | `--time-blocks` | `4` | RDF 分时段演化的时间块数 |
 | `--msd-windows` | `5` | 滑动窗口有效扩散系数 $D(t)$ 的窗口数 |
+
+
+### 7. 外加恒定电场非平衡分子动力学（`run_efield_md.py`）与漂移/迁移率分析
+```bash
+python run_efield_md.py \
+  --equil-dir /path/to/21step_out \
+  --outdir efield_1V_500ps \
+  --voltage-V 1.0 --axis -z \
+  --charge-mode neutral --charge-scale 1.0 \
+  --temp 298 --duration-ps 500 --dump-ps 0.5 --gpu 0
+```
+- **电荷分配**：默认 `--charge-mode neutral`（方案 A）给 `Li:+1, Na:+1, Mn:+2` 赋正电荷，并基于共价拓扑自动识别 `PF6-`、羧酸根 `-COO-`、膦酸/磷酸根 `-POx-` 等阴离子基团保持严格电中性（$\sum q_i = 0$）；可通过 `--charge-scale 0.8` 启用有效电荷缩放因子近似电子极化屏蔽。
+- **自动后处理**：跑完后直接运行 `python analyze_md.py --traj efield_1V_500ps/efield_traj.extxyz --outdir efield_1V_500ps/analysis`，脚本会自动读取同目录 `efield_meta.json`，生成 `07_efield_drift_mobility.png`、`tables/efield_drift.csv` 并在 `res.out` 中汇报各物种的漂移位移 $\langle\Delta r_\parallel(t)\rangle$、漂移速度 $v_d$、电泳迁移率 $\mu$ 与信噪比 SNR。
