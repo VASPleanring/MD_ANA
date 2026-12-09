@@ -641,7 +641,17 @@ def parse_args(argv=None):
     p.add_argument("--extract-clusters", default="Mn:5.0,Li:5.0", help="按 PBC 最小镜像抓取中心元素周围局域结构 (格式 'Mn:5.0,Li:5.0'; 传 'none' 关闭)")
     p.add_argument("--cluster-frames", default="last", help="抓取局域结构的帧选择: last | first | first,last | 逗号分隔帧号")
     p.add_argument("--cluster-whole-mol-max", type=int, default=30, help="默认 30: 保持原子数 ≤ 30 的分子(PF6-/EC/DMC/EMC/小螯合剂)100%完整并 BFS 解包裹，大分子补全环与官能团; -1=全部大分子完整; 0=严格球形原子截断")
-    return p.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    fixed_argv = []
+    i = 0
+    while i < len(raw_argv):
+        if raw_argv[i] == "--efield-axis" and i + 1 < len(raw_argv) and raw_argv[i + 1] in ("-z", "+z", "-x", "+x", "-y", "+y"):
+            fixed_argv.append(f"--efield-axis={raw_argv[i + 1]}")
+            i += 2
+        else:
+            fixed_argv.append(raw_argv[i])
+            i += 1
+    return p.parse_args(fixed_argv)
 
 
 def main(argv=None) -> int:

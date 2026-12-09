@@ -455,7 +455,17 @@ def parse_args(argv=None):
     p.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--seed", type=int, default=1234)
-    return p.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    fixed_argv = []
+    i = 0
+    while i < len(raw_argv):
+        if raw_argv[i] == "--axis" and i + 1 < len(raw_argv) and raw_argv[i + 1] in _AXIS_MAP:
+            fixed_argv.append(f"--axis={raw_argv[i + 1]}")
+            i += 2
+        else:
+            fixed_argv.append(raw_argv[i])
+            i += 1
+    return p.parse_args(fixed_argv)
 
 
 def main(argv=None) -> int:

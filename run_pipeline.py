@@ -235,7 +235,7 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
         "--dtype", dtype,
         "--engine", engine,
         "--skin", skin,
-        "--axis", str(ef.get("axis", "-z")),
+        f"--axis={ef.get('axis', '-z')}",
         "--ramp-ps", str(ef.get("ramp_ps", 20.0)),
         "--charge-mode", str(ef.get("charge_mode", "neutral")),
         "--charges", str(ef.get("charges", "Li:1,Na:1,Mn:2")),

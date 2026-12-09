@@ -204,7 +204,7 @@ CMD_EFIELD=(
     --model "$MODEL_PATH"
     --head "$HEAD"
     --voltage-V "$EFIELD_VOLTAGE_V"
-    --axis "$EFIELD_AXIS"
+    --axis="$EFIELD_AXIS"
     --ramp-ps "$EFIELD_RAMP_PS"
     --charge-mode "$EFIELD_CHARGE_MODE"
     --charges "$EFIELD_CHARGES"
