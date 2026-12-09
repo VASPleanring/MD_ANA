@@ -68,6 +68,7 @@ def _build_analyze_cmd(
     outdir: str,
     temp_K: float,
     ana: Dict[str, Any],
+    clusters_cfg: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     cmd = [
         python_bin, "-u", os.path.join(SCRIPT_DIR, "analyze_md.py"),
@@ -99,6 +100,22 @@ def _build_analyze_cmd(
         cmd += ["--cutoffs", str(ana["cutoffs"])]
     if ana.get("remove_com", True) is False:
         cmd.append("--no-remove-com")
+    cc = clusters_cfg or {}
+    if cc.get("enabled", True):
+        elems = cc.get("elements", {"Mn": 5.0, "Li": 5.0}) or {}
+        if isinstance(elems, dict) and elems:
+            spec = ",".join(f"{k}:{v}" for k, v in elems.items())
+        elif isinstance(elems, str):
+            spec = elems
+        else:
+            spec = "none"
+        cmd += [
+            "--extract-clusters", spec,
+            "--cluster-frames", str(cc.get("frames", "last")),
+            "--cluster-whole-mol-max", str(cc.get("whole_small_mol_max_atoms", 0)),
+        ]
+    else:
+        cmd += ["--extract-clusters", "none"]
     return cmd
 
 
@@ -112,6 +129,7 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
     pr = cfg.get("prod", {})
     ef = cfg.get("efield", {})
     ana = cfg.get("analyze", {})
+    clusters_cfg = cfg.get("local_clusters", {})
 
     work_dir_raw = str(paths.get("work_dir", "."))
     work_dir = os.path.abspath(work_dir_raw)
@@ -122,7 +140,8 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
     efield_dir = _abs_path(work_dir, str(paths.get("efield_outdir", "efield_1V_500ps")))
 
     console_raw = str(paths.get("console_log", "") or "").strip()
-    console_log = _abs_path(work_dir, console_raw) if console_raw else os.path.join(equil_dir, "console.log")
+    default_log = os.path.join(equil_dir, "console.log") if bool(stages_cfg.get("equil", True)) else os.path.join(work_dir, "pipeline.log")
+    console_log = _abs_path(work_dir, console_raw) if console_raw else default_log
 
     python_bin = _resolve_python(rt.get("python_bin"))
     gpu = str(gpu_override if gpu_override is not None else rt.get("gpu", "0"))
@@ -202,6 +221,7 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
         outdir=os.path.join(prod_dir, "analysis"),
         temp_K=float(pr.get("temp", 298.0)),
         ana=ana,
+        clusters_cfg=clusters_cfg,
     )
 
     # Stage 4: run_efield_md.py
@@ -260,6 +280,7 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
         outdir=os.path.join(efield_dir, "analysis"),
         temp_K=float(ef.get("temp", 298.0)),
         ana=ana,
+        clusters_cfg=clusters_cfg,
     )
 
     enabled = {
@@ -336,7 +357,8 @@ def main(argv=None) -> int:
 
     if not args.dry_run:
         os.makedirs(plan["work_dir"], exist_ok=True)
-        os.makedirs(plan["equil_dir"], exist_ok=True)
+        if "equil" in selected:
+            os.makedirs(plan["equil_dir"], exist_ok=True)
         os.makedirs(os.path.dirname(plan["console_log"]), exist_ok=True)
 
     print("=" * 74)
@@ -368,7 +390,8 @@ def main(argv=None) -> int:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        pid_file = os.path.join(plan["equil_dir"], "run.pid")
+        pid_dir = plan["equil_dir"] if "equil" in selected else plan["work_dir"]
+        pid_file = os.path.join(pid_dir, "run.pid")
         with open(pid_file, "w", encoding="utf-8") as fh:
             fh.write(f"{proc.pid}\n")
         print(f"[已后台启动] PID={proc.pid} (已保存至 {pid_file})")

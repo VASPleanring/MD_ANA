@@ -15,6 +15,7 @@ from .coordination import (
     analyze_coordination_evolution,
     check_nvt_stationarity,
 )
+from .clusters import extract_local_clusters, parse_cluster_spec
 from .efield import analyze_efield_drift_mobility, discover_efield_metadata
 from .energy import analyze_energy_evolution
 from .io import Trajectory, load_equil21_logs, load_trajectory, unwrap_positions
@@ -202,6 +203,7 @@ def _write_markdown_report(
     stationarity_res: Dict,
     figures: List[str],
     efield_res: Optional[Dict] = None,
+    cluster_res: Optional[Dict] = None,
 ) -> str:
     lines: List[str] = [
         "# MD 后处理与时间演化分析报告",
@@ -395,6 +397,15 @@ def _write_markdown_report(
         lines.append(f"\n- 电场估算总离子电导率: **{efield_res['sigma_field_total_mS_cm']:.4f} mS/cm**")
         lines.append("")
 
+    if cluster_res and cluster_res.get("available"):
+        lines.append("## 局域溶剂化结构抓取 (PBC 最小镜像)")
+        lines.append(
+            f"- 输出目录: `{cluster_res['outdir']}` | 抓取帧: `{cluster_res['frames_extracted']}` | "
+            f"截断配置: `{cluster_res['element_cutoffs']}` (Å) | 共导出 **{cluster_res['total_clusters']}** 个 `.xyz` 团簇文件 (`{cluster_res['counts_by_element']}`)"
+        )
+        lines.append("- 汇总清单: `local_clusters/clusters_summary.csv`（所有团簇均已以中心离子为原点做周期性最小镜像解包裹）")
+        lines.append("")
+
     if figures:
         sec_num = 9 if (efield_res and efield_res.get("available")) else 8
         lines.append(f"## {sec_num}. 生成图表")
@@ -418,6 +429,7 @@ def _build_res_out_summary(
     chel_res: Dict,
     outdir: str,
     efield_res: Optional[Dict] = None,
+    cluster_res: Optional[Dict] = None,
 ) -> str:
     """Build structured Chinese executive summary & data-validity audit for stdout and res.out."""
     out: List[str] = [
@@ -550,6 +562,11 @@ def _build_res_out_summary(
         out.append("  [部分受限 / 注意以下事项]:")
         for wi, w in enumerate(warnings, 1):
             out.append(f"    {wi}. {w}")
+    if cluster_res and cluster_res.get("available"):
+        out.append(
+            f"  局域结构: 已导出 {cluster_res['total_clusters']} 个 PBC 团簇 ({cluster_res['counts_by_element']}, "
+            f"截断 {cluster_res['element_cutoffs']} Å) -> {cluster_res['outdir']}"
+        )
     out.append(f"  输出目录: {os.path.abspath(outdir)}")
     out.append("=" * 78)
     return "\n".join(out) + "\n"
@@ -621,6 +638,9 @@ def parse_args(argv=None):
     p.add_argument("--voltage-V", type=float, default=None, help="手动指定施加在盒子轴向上的电势差 (V; 留空则自动读取 efield_meta.json)")
     p.add_argument("--efield-axis", default=None, choices=["-z", "+z", "-x", "+x", "-y", "+y"], help="电场方向 (默认从 efield_meta.json 读取或 -z)")
     p.add_argument("--efield-skip-frac", type=float, default=0.10, help="电场漂移速度线性拟合跳过前段瞬态的比例 (默认 0.10)")
+    p.add_argument("--extract-clusters", default="Mn:5.0,Li:5.0", help="按 PBC 最小镜像抓取中心元素周围局域结构 (格式 'Mn:5.0,Li:5.0'; 传 'none' 关闭)")
+    p.add_argument("--cluster-frames", default="last", help="抓取局域结构的帧选择: last | first | first,last | 逗号分隔帧号")
+    p.add_argument("--cluster-whole-mol-max", type=int, default=0, help="若 >0, 保持原子数 ≤ 该值的小分子(如 PF6-/EC/DMC)完整不被截断 (0=严格球形截断)")
     return p.parse_args(argv)
 
 
@@ -738,6 +758,22 @@ def main(argv=None) -> int:
     if efield_res.get("available"):
         print(f"[md_ana] Electric field detected ({efield_res['axis']}, |E|={efield_res['efield_mag_V_per_A']:.5f} V/Å, V={efield_res['voltage_V']:.3f} V)")
 
+    # 5c. PBC-aware local cluster extraction (e.g., all Mn & Li within 5.0 Å)
+    cluster_cutoffs = parse_cluster_spec(args.extract_clusters)
+    if cluster_cutoffs:
+        cluster_dir = os.path.join(args.outdir, "local_clusters")
+        cluster_res = extract_local_clusters(
+            traj,
+            outdir=cluster_dir,
+            element_cutoffs=cluster_cutoffs,
+            frames=args.cluster_frames,
+            whole_small_mol_max_atoms=args.cluster_whole_mol_max,
+        )
+        if cluster_res.get("available"):
+            print(f"[md_ana] Extracted {cluster_res['total_clusters']} local PBC clusters ({cluster_res['counts_by_element']}) -> {cluster_dir}")
+    else:
+        cluster_res = {"available": False, "reason": "Disabled by --extract-clusters"}
+
     # 6. Figures
     fig_dir = os.path.join(args.outdir, "figures")
     os.makedirs(fig_dir, exist_ok=True)
@@ -773,6 +809,7 @@ def main(argv=None) -> int:
         "coordination": coord_res,
         "chelator": chel_res,
         "efield": efield_res,
+        "local_clusters": {k: v for k, v in cluster_res.items() if k != "records"},
     })
     json_path = os.path.join(args.outdir, "summary.json")
     with open(json_path, "w", encoding="utf-8") as fh:
@@ -781,12 +818,14 @@ def main(argv=None) -> int:
     report_path = _write_markdown_report(
         args.outdir, traj_info, energy_res, msd_res, rdf_res, res_data, coord_res, chel_res, stationarity_res, figures,
         efield_res=efield_res,
+        cluster_res=cluster_res,
     )
     diag_path = _write_diagnostic_feedback(args.outdir, args.traj, traj_info, msd_res, res_data, figures)
 
     res_out_text = _build_res_out_summary(
         traj_info, energy_res, stationarity_res, msd_res, rdf_res, res_data, coord_res, chel_res, args.outdir,
         efield_res=efield_res,
+        cluster_res=cluster_res,
     )
     res_out_path = os.path.join(args.outdir, "res.out")
     with open(res_out_path, "w", encoding="utf-8") as fh:

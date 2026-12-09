@@ -14,7 +14,7 @@ paths:
   equil_outdir: "21step_out"           # 阶段 1 输出目录 (final_equilibrated.traj + bonds.json)
   prod_outdir: "prod_nvt_500ps"        # 阶段 2 零场成品 MD 输出目录
   efield_outdir: "efield_1V_500ps"     # 阶段 4 外加电场 NEMD 输出目录
-  console_log: ""                      # 留空默认写入 <equil_outdir>/console.log
+  console_log: ""                      # 留空: 启用 equil 时写入 <equil_outdir>/console.log, 否则写入 <work_dir>/pipeline.log
 
 # 2. 流程阶段开关 (true=执行, false=跳过)
 stages:
@@ -109,3 +109,12 @@ analyze:
   time_blocks: 4                       # RDF 分时段演化窗口数
   msd_windows: 5                       # 滑动窗口有效扩散系数窗口数
   remove_com: true                     # true=扣除体系质心漂移
+
+# 8. 局域溶剂化结构抓取 (考虑周期性边界条件 PBC 最小镜像, 导出到 <analysis>/local_clusters/)
+local_clusters:
+  enabled: true                        # true=自动抓取所有指定中心离子周围团簇并保存为 .xyz
+  elements:                            # 中心元素: 截断半径 (Å)
+    Mn: 5.0
+    Li: 5.0
+  frames: "last"                       # 抓取帧: "last"(末帧) | "first" | "first,last" | 帧索引如 "0,500,-1"
+  whole_small_mol_max_atoms: 0         # 0=严格球形截断; 若设 30 则对 ≤30 原子的游离小分子(PF6-/EC/DMC)保持完整不断键
