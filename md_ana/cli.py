@@ -225,7 +225,7 @@ def _write_markdown_report(
     if msd_res.get("available") and msd_res.get("species"):
         lines.append(
             f"- 滞后曲线范围: **0 – {msd_res.get('max_lag_ps', 0):.1f} ps**（全部 NVT 帧均参与多时间原点平均；"
-            f"自动线性区搜索上限 {int(msd_res.get('fit_max_lag_frac', 0.75)*100)}%T，采用时间原点加权拟合）"
+            f"双端截断自动线性区搜索区间 [{int(msd_res.get('fit_min_lag_frac', 0.10)*100)}%T, {int(msd_res.get('fit_max_lag_frac', 0.50)*100)}%T]，采用时间原点加权拟合）"
         )
         lines.append("")
         lines.append("| 物种 | 数量 | 传输机制 | 拟合窗口 (ps) | RMSD@0.5T (Å) | D (cm²/s) | D_上限 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) |")
@@ -544,7 +544,9 @@ def parse_args(argv=None):
     p.add_argument("--r-max", type=float, default=10.0, help="RDF 最大截断半径 (Å)")
     p.add_argument("--dr", type=float, default=0.05, help="RDF 径向步长 (Å)")
     p.add_argument("--msd-fit-frac", type=float, nargs=2, default=None, help="手动指定 MSD 拟合区间比例 (默认留空=在 0..fit-max-lag-frac 内自动搜索最佳线性区)")
-    p.add_argument("--fit-max-lag-frac", type=float, default=0.75, help="MSD 自动搜索线性区的最大滞后比例 (默认 0.75, 全曲线仍展示 0..1.0T)")
+    p.add_argument("--fit-min-lag-frac", type=float, default=0.10, help="MSD 拟合排除前段弹道/笼内快松弛的最小滞后比例 (默认 0.10, 即 500 ps 跳过前 50 ps)")
+    p.add_argument("--fit-max-lag-frac", type=float, default=0.50, help="MSD 拟合排除尾部高噪声的最大滞后比例 (默认 0.50, 即 500 ps 截断至 250 ps)")
+    p.add_argument("--plot-max-lag-frac", type=float, default=0.50, help="MSD 绘图展示的最大滞后比例 (默认 0.50 隐藏低统计噪尾; 设为 1.0 可看全 0..T)")
     p.add_argument("--max-lag-frac", type=float, default=0.5, help="停留时间自相关函数 C(t) 的最大可靠滞后比例 (默认 0.5)")
     p.add_argument("--temperature", type=float, default=298.0, help="温度 (K), 用于 Nernst-Einstein 电导率估算")
     p.add_argument("--grace-frames", type=int, default=1, help="连续停留时间容忍短暂断开的帧数 (消除热抖动)")
@@ -605,6 +607,7 @@ def main(argv=None) -> int:
         remove_com=not args.no_remove_com,
         fit_frac=tuple(args.msd_fit_frac) if args.msd_fit_frac is not None else None,
         max_lag_frac=1.0,
+        fit_min_lag_frac=args.fit_min_lag_frac,
         fit_max_lag_frac=args.fit_max_lag_frac,
         temperature_K=args.temperature,
         n_windows=args.msd_windows,
@@ -643,6 +646,7 @@ def main(argv=None) -> int:
         target_metal="Mn",
         rcut_A=args.chelator_cutoff,
         fit_frac=tuple(args.msd_fit_frac) if args.msd_fit_frac is not None else None,
+        fit_min_lag_frac=args.fit_min_lag_frac,
         fit_max_lag_frac=args.fit_max_lag_frac,
     )
     stationarity_res = check_nvt_stationarity(energy_res, coord_res, traj_full)
@@ -654,7 +658,7 @@ def main(argv=None) -> int:
     prod_start_ps = float(traj.times_ps[0]) if skip_idx > 0 else None
     for p_out in [
         plot_energy_evolution(energy_res, os.path.join(fig_dir, "01_energy_evolution.png"), prod_start_ps=prod_start_ps),
-        plot_msd_diffusion(msd_res, os.path.join(fig_dir, "02_msd_diffusion.png"), chelator_res=chel_res),
+        plot_msd_diffusion(msd_res, os.path.join(fig_dir, "02_msd_diffusion.png"), chelator_res=chel_res, plot_max_lag_frac=args.plot_max_lag_frac),
         plot_residence_and_solvation(res_data, os.path.join(fig_dir, "04_residence_solvation.png")),
         plot_coordination_transfer(coord_res, os.path.join(fig_dir, "05_coordination_transfer.png")),
         plot_chelator_mn_locking(chel_res, msd_res, os.path.join(fig_dir, "06_chelator_mn_locking.png")),

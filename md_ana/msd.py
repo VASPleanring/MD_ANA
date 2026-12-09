@@ -134,7 +134,8 @@ def _find_best_linear_window(
     lags_ps: np.ndarray,
     msd_total: np.ndarray,
     n_total: int,
-    fit_max_lag_frac: float = 0.75,
+    fit_min_lag_frac: float = 0.10,
+    fit_max_lag_frac: float = 0.50,
 ) -> Tuple[int, int]:
     """Search within [0.05*T, fit_max_lag_frac*T] for the best linear/Fickian fitting window.
 
@@ -142,12 +143,14 @@ def _find_best_linear_window(
     Tier 2: Best quasi-linear positive-slope window (slope > 0, R^2 >= 0.40, beta > 0.05).
     Tier 3: Fallback to [10%, 50%] of trajectory (or reliable positive segment).
     """
-    n_search = max(4, min(len(lags_ps), int(np.floor(n_total * fit_max_lag_frac)) + 1))
-    if n_search < 8:
-        return 1, n_search
+    i_min = max(1, int(np.floor(n_total * fit_min_lag_frac)))
+    n_search = max(i_min + 3, min(len(lags_ps), int(np.floor(n_total * fit_max_lag_frac)) + 1))
+    span_avail = n_search - i_min
+    if span_avail < 6:
+        return i_min, n_search
 
-    min_span = max(5, int(round(0.20 * n_search)))
-    grid = np.unique(np.linspace(1, n_search, min(32, n_search)).astype(int))
+    min_span = max(5, int(round(0.25 * span_avail)))
+    grid = np.unique(np.linspace(i_min, n_search, min(32, span_avail + 1)).astype(int))
 
     best_t1 = None
     best_t1_score = -1e18
@@ -182,8 +185,8 @@ def _find_best_linear_window(
         return best_t1
     if best_t2 is not None:
         return best_t2
-    i0_fb = max(1, int(round(0.10 * n_total)))
-    i1_fb = min(len(lags_ps), max(i0_fb + 2, int(round(0.50 * n_total))))
+    i0_fb = i_min
+    i1_fb = n_search
     return i0_fb, i1_fb
 
 
@@ -194,7 +197,8 @@ def fit_diffusion(
     fit_frac: Optional[Tuple[float, float]] = None,
     total_frames: Optional[int] = None,
     auto_linear_region: bool = True,
-    fit_max_lag_frac: float = 0.75,
+    fit_min_lag_frac: float = 0.10,
+    fit_max_lag_frac: float = 0.50,
 ) -> Dict[str, object]:
     """Fit 3D Einstein relation MSD(t) = 6 D t + c on the auto-detected or user-specified linear region."""
     n_avail = len(lags_ps)
@@ -219,7 +223,7 @@ def fit_diffusion(
         }
 
     if auto_linear_region and fit_frac is None:
-        i0, i1 = _find_best_linear_window(lags_ps, msd_total, n_total=n_ref, fit_max_lag_frac=fit_max_lag_frac)
+        i0, i1 = _find_best_linear_window(lags_ps, msd_total, n_total=n_ref, fit_min_lag_frac=fit_min_lag_frac, fit_max_lag_frac=fit_max_lag_frac)
         fit_mode = "auto_linear"
     else:
         ff = fit_frac if fit_frac is not None else (0.1, 0.75)
@@ -382,7 +386,8 @@ def analyze_msd_diffusion(
     remove_com: bool = True,
     fit_frac: Optional[Tuple[float, float]] = None,
     max_lag_frac: float = 1.0,
-    fit_max_lag_frac: float = 0.75,
+    fit_min_lag_frac: float = 0.10,
+    fit_max_lag_frac: float = 0.50,
     temperature_K: float = 298.0,
     n_windows: int = 5,
     unwrapped: Optional[np.ndarray] = None,
@@ -410,7 +415,9 @@ def analyze_msd_diffusion(
         "max_lag_ps": float(lags_ps[-1]),
         "reliable_lag_ps": reliable_lag_ps,
         "max_lag_frac": max_lag_frac,
+        "fit_min_lag_frac": fit_min_lag_frac,
         "fit_max_lag_frac": fit_max_lag_frac,
+        "min_reliable_lag_ps": float(max(1, int(np.floor(traj.n_frames * fit_min_lag_frac))) * dt_ps),
         "remove_com": remove_com,
         "temperature_K": temperature_K,
         "lags_ps": lags_ps,
@@ -436,6 +443,7 @@ def analyze_msd_diffusion(
             fit_frac=fit_frac,
             total_frames=traj.n_frames,
             auto_linear_region=auto_linear_region and (fit_frac is None),
+            fit_min_lag_frac=fit_min_lag_frac,
             fit_max_lag_frac=fit_max_lag_frac,
         )
         beta_lim = max(5, min(max_lag_idx, int(np.floor(traj.n_frames * min(0.85, max_lag_frac)))))

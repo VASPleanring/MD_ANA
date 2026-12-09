@@ -152,6 +152,7 @@ def plot_msd_diffusion(
     msd_res: Dict[str, object],
     outpath: str,
     chelator_res: Optional[Dict[str, object]] = None,
+    plot_max_lag_frac: float = 0.50,
 ) -> Optional[str]:
     """2x2 MSD & Diffusion diagnostic figure (full 0..T lag curve):
       (a) Full-range Linear MSD (solid 0..0.5T high-stat, dotted 0.5T..T tail) + Einstein linear fit
@@ -162,12 +163,15 @@ def plot_msd_diffusion(
     if not msd_res.get("available") or not msd_res.get("species"):
         return None
 
-    lags = msd_res["lags_ps"]
-    rel_ps = float(msd_res.get("reliable_lag_ps", 0.5 * float(lags[-1]) if len(lags) else 0.0))
+    lags_all = msd_res["lags_ps"]
+    n_plot = max(3, min(len(lags_all), int(np.floor(len(lags_all) * plot_max_lag_frac)) + 1))
+    lags = lags_all[:n_plot]
+    rel_ps = float(msd_res.get("reliable_lag_ps", 0.5 * float(lags_all[-1]) if len(lags_all) else 0.0))
+    min_rel_ps = float(msd_res.get("min_reliable_lag_ps", 0.0))
     species_map = dict(msd_res["species"])
 
     # Optionally overlay Chelator COM MSD alongside ions
-    if chelator_res and chelator_res.get("available") and len(chelator_res.get("lags_ps", [])) == len(lags):
+    if chelator_res and chelator_res.get("available") and len(chelator_res.get("lags_ps", [])) == len(lags_all):
         cm = chelator_res["chelator_msd"]
         species_map["Chelator"] = {
             "msd_total_A2": cm["msd_total_A2"],
@@ -184,7 +188,7 @@ def plot_msd_diffusion(
 
     for sp, data in species_map.items():
         c = SPECIES_COLORS.get(sp, "#333333")
-        msd = data["msd_total_A2"]
+        msd = data["msd_total_A2"][:n_plot]
         fit = data["fit"]
         regime = fit.get("regime", "unknown")
         is_diff = bool(fit.get("is_diffusive", False))
@@ -230,7 +234,9 @@ def plot_msd_diffusion(
 
         lb = data.get("local_beta", {})
         if len(lb.get("lags_ps", [])) > 1:
-            ax_beta.semilogx(lb["lags_ps"], lb["beta"], color=c, lw=1.7, label=f"{sp} (fit β={beta_fit:.2f})")
+            lb_m = lb["lags_ps"] <= float(lags[-1]) + 1e-9
+            if np.sum(lb_m) > 1:
+                ax_beta.semilogx(lb["lags_ps"][lb_m], lb["beta"][lb_m], color=c, lw=1.7, label=f"{sp} (fit β={beta_fit:.2f})")
 
         ngp = data.get("ngp_vanhove", {})
         if ngp.get("available"):
@@ -243,12 +249,16 @@ def plot_msd_diffusion(
             y0 = float(np.median(y_vals))
             ax_log.loglog(t_ref, y0 * (t_ref / t_ref[0]), "k:", lw=1.3, alpha=0.75, label="Slope = 1 (Fickian)")
 
+    if min_rel_ps > 0 and min_rel_ps < float(lags[-1]):
+        ax_lin.axvspan(0.0, min_rel_ps, color="#AAAAAA", alpha=0.14, label=f"Excluded head (0–{min_rel_ps:.0f} ps, ballistic/cage)")
+        ax_log.axvline(min_rel_ps, color="#888888", ls=":", lw=1.0, alpha=0.75)
+        ax_beta.axvline(min_rel_ps, color="#888888", ls=":", lw=1.0, alpha=0.75)
     if rel_ps > 0 and rel_ps < float(lags[-1]) - 1e-6:
         ax_lin.axvline(rel_ps, color="gray", ls="-.", lw=1.0, alpha=0.7, label=f"0.5T ({rel_ps:.0f} ps, high-stat boundary)")
         ax_log.axvline(rel_ps, color="gray", ls="-.", lw=0.9, alpha=0.6)
         ax_beta.axvline(rel_ps, color="gray", ls="-.", lw=0.9, alpha=0.6)
 
-    ax_lin.set_title(f"(a) Full-Range MSD (0–{float(lags[-1]):.0f} ps) & Linear Fit")
+    ax_lin.set_title(f"(a) MSD (0–{float(lags[-1]):.0f} ps) & Two-Sided Truncated Linear Fit")
     ax_lin.set_xlabel("Lag Time Δt (ps)")
     ax_lin.set_ylabel("MSD (Å²)")
     ax_lin.set_ylim(bottom=0.0)

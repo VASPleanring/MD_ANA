@@ -359,7 +359,8 @@ def analyze_chelator_chelation_and_mobility(
     target_metal: str = "Mn",
     rcut_A: float = 2.80,
     fit_frac: Optional[Tuple[float, float]] = None,
-    fit_max_lag_frac: float = 0.75,
+    fit_min_lag_frac: float = 0.10,
+    fit_max_lag_frac: float = 0.50,
 ) -> Dict[str, object]:
     """Molecule-level analysis of N-containing chelators:
       1) Persistent chelation & denticity of chelators to each target metal (Mn),
@@ -413,7 +414,7 @@ def analyze_chelator_chelation_and_mobility(
     fit_chel_all = fit_diffusion(
         lags_ps, msd_chel_tot, msd_atom=msd_chel_atom,
         fit_frac=fit_frac, total_frames=n_frames,
-        auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+        auto_linear_region=(fit_frac is None), fit_min_lag_frac=fit_min_lag_frac, fit_max_lag_frac=fit_max_lag_frac,
     )
     beta_chel = compute_local_beta(lags_ps, msd_chel_tot, max_lag_idx=max(5, int(n_frames * 0.85)))
 
@@ -525,7 +526,7 @@ def analyze_chelator_chelation_and_mobility(
             sub_fit = fit_diffusion(
                 lags_ps, sub_tot, msd_atom=sub_a,
                 fit_frac=fit_frac, total_frames=n_frames,
-                auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+                auto_linear_region=(fit_frac is None), fit_min_lag_frac=fit_min_lag_frac, fit_max_lag_frac=fit_max_lag_frac,
             )
             return {"count": len(indices), "msd_A2": sub_tot, "fit": sub_fit}
 
@@ -547,7 +548,7 @@ def analyze_chelator_chelation_and_mobility(
         sub_fit = fit_diffusion(
             lags_ps, sub_tot, msd_atom=sub_a,
             fit_frac=fit_frac, total_frames=n_frames,
-            auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+            auto_linear_region=(fit_frac is None), fit_min_lag_frac=fit_min_lag_frac, fit_max_lag_frac=fit_max_lag_frac,
         )
         return {"count": len(ci_list), "msd_A2": sub_tot, "fit": sub_fit}
 

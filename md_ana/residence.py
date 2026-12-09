@@ -106,7 +106,7 @@ def _fit_kww(lags_ps: np.ndarray, c_t: np.ndarray, locked_threshold: float = 0.8
         ss_tot = float(np.sum((y - np.mean(y)) ** 2))
         r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-18 else float("nan")
 
-        if not np.isfinite(tau_mean) or tau_mean > 20.0 * t_max:
+        if not np.isfinite(tau_mean) or tau_mean > 3.0 * t_max:
             status = "slow_decay"
         else:
             status = "fitted"
