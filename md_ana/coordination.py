@@ -1,5 +1,6 @@
 """Chemical-environment identification, coordination transfer tracking,
-and first-half vs second-half NVT stationarity diagnostics for Mn/Li electrolytes."""
+N-chelator molecule-level Mn locking & chelator mobility analysis,
+and first-half vs second-half NVT stationarity diagnostics."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -7,7 +8,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .io import Trajectory, mic_distance_matrix
+from .io import ATOMIC_MASSES, Trajectory, mic_distance_matrix
+from .msd import compute_local_beta, fit_diffusion, msd_fft_per_atom
 from .residence import DEFAULT_CUTOFFS_A
 
 # Standard covalent radii (Å) for molecular topology reconstruction on frame 0
@@ -49,8 +51,8 @@ def _build_molecular_topology(traj: Trajectory) -> Dict[str, object]:
                 adj[u].append(v)
                 adj[v].append(u)
 
-    # Connected components -> molecules
     atom_to_mol: Dict[int, int] = {}
+    mol_atoms: Dict[int, List[int]] = {}
     mol_formulas: Dict[int, str] = {}
     visited = set()
     mol_id = 0
@@ -70,11 +72,11 @@ def _build_molecular_topology(traj: Trajectory) -> Dict[str, object]:
         counts = Counter(sp[x] for x in comp)
         formula = "".join(f"{el}{counts[el]}" for el in sorted(counts))
         mol_formulas[mol_id] = formula
+        mol_atoms[mol_id] = sorted(comp)
         for x in comp:
             atom_to_mol[x] = mol_id
         mol_id += 1
 
-    # Classify each coordinating ligand atom (O, N, F, S, Cl)
     ligand_indices = [i for i in non_metal if sp[i] in _LIGAND_ELEMENTS]
     atom_group: Dict[int, str] = {}
 
@@ -129,13 +131,41 @@ def _build_molecular_topology(traj: Trajectory) -> Dict[str, object]:
 
     mol_counts = Counter(mol_formulas.values())
     return {
+        "adj": adj,
         "ligand_indices": ligand_indices,
         "atom_group": atom_group,
         "atom_to_mol": atom_to_mol,
+        "mol_atoms": mol_atoms,
         "mol_formulas": mol_formulas,
         "molecule_counts": dict(mol_counts.most_common()),
         "ligand_group_counts": dict(Counter(atom_group.values()).most_common()),
     }
+
+
+def _unwrap_molecule_whole_frame0(
+    mol_atom_ids: List[int],
+    adj: Dict[int, List[int]],
+    pos0: np.ndarray,
+    cell0: np.ndarray,
+    pbc: Tuple[bool, bool, bool],
+) -> np.ndarray:
+    """Reconstruct whole-molecule coordinates on frame 0 using BFS along covalent bonds."""
+    inv_cell0 = np.linalg.inv(cell0)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    local_pos: Dict[int, np.ndarray] = {mol_atom_ids[0]: pos0[mol_atom_ids[0]].copy()}
+    queue = [mol_atom_ids[0]]
+    mol_set = set(mol_atom_ids)
+    while queue:
+        u = queue.pop(0)
+        pu = local_pos[u]
+        for v in adj[u]:
+            if v in mol_set and v not in local_pos:
+                dr = pos0[v] - pu
+                frac = dr @ inv_cell0
+                frac[:, ] = np.where(pbc_arr, frac - np.round(frac), frac)
+                local_pos[v] = pu + frac @ cell0
+                queue.append(v)
+    return np.array([local_pos.get(a, pos0[a]) for a in mol_atom_ids], dtype=np.float64)
 
 
 def analyze_coordination_evolution(
@@ -171,7 +201,7 @@ def analyze_coordination_evolution(
     all_groups = sorted(set(lig_groups))
 
     half_idx = max(1, n_frames // 2)
-    edge_win = max(1, min(10, n_frames // 20))  # first 5% vs last 5% for net transfer detection
+    edge_win = max(1, min(10, n_frames // 20))
 
     center_results: Dict[str, object] = {}
 
@@ -185,7 +215,6 @@ def analyze_coordination_evolution(
             dtype=np.float64,
         )
 
-        # Contact tensor (T, N_center, N_lig)
         contacts = np.zeros((n_frames, len(c_idx), len(lig_idx_arr)), dtype=np.bool_)
         for t in range(n_frames):
             dmat = mic_distance_matrix(
@@ -193,15 +222,14 @@ def analyze_coordination_evolution(
             )
             contacts[t] = dmat <= rcut_vec[None, :]
 
-        # 1. Chemical-group CN(t) and 1st-half vs 2nd-half comparison
         group_cn_t: Dict[str, np.ndarray] = {}
         group_summary: Dict[str, Dict[str, float]] = {}
         for grp in all_groups:
             g_mask = np.array([lg == grp for lg in lig_groups], dtype=bool)
             if not np.any(g_mask):
                 continue
-            cn_g_per_ion = np.sum(contacts[:, :, g_mask], axis=2)  # (T, N_center)
-            cn_g_t = np.mean(cn_g_per_ion, axis=1)                 # (T,)
+            cn_g_per_ion = np.sum(contacts[:, :, g_mask], axis=2)
+            cn_g_t = np.mean(cn_g_per_ion, axis=1)
             mean_all = float(np.mean(cn_g_t))
             if mean_all < 1e-4 and float(np.max(cn_g_t)) < 1e-4:
                 continue
@@ -220,8 +248,7 @@ def analyze_coordination_evolution(
         tot_m1 = float(np.mean(total_cn_t[:half_idx]))
         tot_m2 = float(np.mean(total_cn_t[half_idx:])) if half_idx < n_frames else tot_m1
 
-        # 2. Shell retention vs t=0: Jaccard similarity J(t) and retained fraction R(t)
-        s0 = contacts[0]  # (N_center, N_lig)
+        s0 = contacts[0]
         jaccard_t = np.ones(n_frames, dtype=np.float64)
         retained_frac_t = np.ones(n_frames, dtype=np.float64)
         for t in range(n_frames):
@@ -233,8 +260,6 @@ def analyze_coordination_evolution(
             jaccard_t[t] = float(np.mean(j_ion))
             retained_frac_t[t] = float(np.mean(r_ion))
 
-        # 3. Net ligand transfer / switching between initial window (first 5%) and final window (last 5%)
-        # A ligand is considered persistently present in a window if bound >= 50% of frames in that window.
         init_shell = np.mean(contacts[:edge_win], axis=0) >= 0.5
         final_shell = np.mean(contacts[-edge_win:], axis=0) >= 0.5
 
@@ -281,7 +306,6 @@ def analyze_coordination_evolution(
                 "final_groups": final_comp,
             })
 
-        # Transfer summary classification
         transfer_frac = float(n_ions_transferred / max(1, len(c_idx)))
         j_final_mean = float(np.mean([r["jaccard_init_final"] for r in per_ion_records]))
         if j_final_mean >= 0.90 and transfer_frac < 0.25:
@@ -325,6 +349,232 @@ def analyze_coordination_evolution(
             "ligand_group_counts": topo["ligand_group_counts"],
         },
         "centers": center_results,
+    }
+
+
+def analyze_chelator_chelation_and_mobility(
+    traj: Trajectory,
+    unwrapped: Optional[np.ndarray] = None,
+    chelator_element: str = "N",
+    target_metal: str = "Mn",
+    rcut_A: float = 2.80,
+    fit_frac: Optional[Tuple[float, float]] = None,
+    fit_max_lag_frac: float = 0.75,
+) -> Dict[str, object]:
+    """Molecule-level analysis of N-containing chelators:
+      1) Persistent chelation & denticity of chelators to each target metal (Mn),
+         testing whether Mn transfers from its initial chelator molecule(s).
+      2) Chelator Center-of-Mass (COM) MSD, RMSD, and diffusion coefficient
+         (overall, Mn-bound chelators vs unbound chelators).
+      3) Mobility comparison: chelated Mn vs unchelated Mn vs chelator COM.
+    """
+    if traj.n_frames < 2:
+        return {"available": False, "reason": "Requires >= 2 frames for chelator dynamics."}
+
+    topo = _build_molecular_topology(traj)
+    mol_atoms: Dict[int, List[int]] = topo["mol_atoms"]
+    mol_formulas: Dict[int, str] = topo["mol_formulas"]
+    adj = topo["adj"]
+    sp = traj.species
+
+    chelator_mids = sorted(
+        mid for mid, atoms in mol_atoms.items()
+        if any(sp[i] == chelator_element for i in atoms)
+    )
+    if not chelator_mids:
+        return {"available": False, "reason": f"No {chelator_element}-containing chelator molecules found."}
+
+    n_frames = traj.n_frames
+    n_chel = len(chelator_mids)
+    dt_ps = traj.dt_ps
+    lags_ps = np.arange(n_frames, dtype=np.float64) * dt_ps
+    chel_formulas = Counter(mol_formulas[m] for m in chelator_mids)
+
+    # 1. Build unwrapped COM trajectory for each chelator molecule (T, N_chel, 3)
+    pos_u = unwrapped if unwrapped is not None else traj.positions
+    chel_com_u = np.zeros((n_frames, n_chel, 3), dtype=np.float64)
+    chel_donor_atoms: List[List[int]] = []
+
+    for ci, mid in enumerate(chelator_mids):
+        aids = mol_atoms[mid]
+        chel_donor_atoms.append([i for i in aids if sp[i] in ("O", "N", "S")])
+        masses = np.array([ATOMIC_MASSES.get(str(sp[i]), 12.0) for i in aids], dtype=np.float64)
+        w = masses / np.sum(masses)
+        # Reconstruct whole molecule on frame 0 and apply unwrapped displacements
+        whole0 = _unwrap_molecule_whole_frame0(aids, adj, traj.positions[0], traj.cells[0], traj.pbc)
+        disp_atoms = pos_u[:, aids, :] - pos_u[0:1, aids, :]  # (T, n_a, 3)
+        whole_t = whole0[None, :, :] + disp_atoms
+        chel_com_u[:, ci, :] = np.tensordot(whole_t, w, axes=([1], [0]))
+
+    # 2. Chelator COM MSD & Diffusion (all chelators)
+    msd_chel_atom, _ = msd_fft_per_atom(chel_com_u)
+    msd_chel_tot = np.mean(msd_chel_atom, axis=1)
+    msd_chel_std = np.std(msd_chel_atom, axis=1, ddof=1) if n_chel > 1 else np.zeros_like(msd_chel_tot)
+    fit_chel_all = fit_diffusion(
+        lags_ps, msd_chel_tot, msd_atom=msd_chel_atom,
+        fit_frac=fit_frac, total_frames=n_frames,
+        auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+    )
+    beta_chel = compute_local_beta(lags_ps, msd_chel_tot, max_lag_idx=max(5, int(n_frames * 0.85)))
+
+    # 3. Molecule-level Mn <-> Chelator chelation tracking
+    m_idx = traj.indices(target_metal)
+    n_m = len(m_idx)
+    edge_win = max(1, min(10, n_frames // 20))
+
+    # denticity[t, mi, ci] = number of donor atoms of chelator ci within rcut_A of metal mi at frame t
+    denticity = np.zeros((n_frames, n_m, n_chel), dtype=np.int16)
+    if n_m > 0:
+        for t in range(n_frames):
+            m_pos = traj.positions[t, m_idx]
+            for ci, donors in enumerate(chel_donor_atoms):
+                if not donors:
+                    continue
+                dmat = mic_distance_matrix(m_pos, traj.positions[t, donors], traj.cells[t], traj.pbc)
+                denticity[t, :, ci] = np.sum(dmat <= rcut_A, axis=1)
+
+    bound_mat = denticity > 0  # (T, n_m, n_chel)
+    total_denticity_t = np.sum(denticity, axis=2)  # (T, n_m)
+
+    # Individual Mn MSD & per-Mn chelation records
+    mn_records: List[Dict[str, object]] = []
+    mn_chel_dist_t: Dict[str, np.ndarray] = {}
+    chelated_mn_indices: List[int] = []
+    unchelated_mn_indices: List[int] = []
+    bound_chel_ci_set = set()
+
+    if n_m > 0:
+        mn_pos_u = pos_u[:, m_idx, :]
+        msd_mn_atom, _ = msd_fft_per_atom(mn_pos_u)
+        half_idx = min(n_frames - 1, max(1, n_frames // 2))
+
+        for mi in range(n_m):
+            init_c = set(np.where(np.mean(bound_mat[:edge_win, mi, :], axis=0) >= 0.5)[0].tolist())
+            final_c = set(np.where(np.mean(bound_mat[-edge_win:, mi, :], axis=0) >= 0.5)[0].tolist())
+            ever_c = set(np.where(np.any(bound_mat[:, mi, :], axis=0))[0].tolist())
+
+            mean_bound_frac = float(np.mean(np.any(bound_mat[:, mi, :], axis=1)))
+            if mean_bound_frac >= 0.5:
+                chelated_mn_indices.append(mi)
+            else:
+                unchelated_mn_indices.append(mi)
+
+            for ci in ever_c:
+                if float(np.mean(bound_mat[:, mi, ci])) >= 0.5:
+                    bound_chel_ci_set.add(ci)
+
+            # Persistence with initial chelator molecule(s)
+            if init_c:
+                init_list = sorted(init_c)
+                still_init_t = np.any(bound_mat[:, mi, init_list], axis=1)
+                init_retention_frac = float(np.mean(still_init_t))
+                transferred_to_new = bool(len(final_c - init_c) > 0)
+                dissociated_from_init = bool(len(init_c - final_c) > 0)
+
+                # Primary initial chelator (highest initial denticity)
+                prim_ci = max(init_list, key=lambda c: float(np.mean(denticity[:edge_win, mi, c])))
+                # MIC distance between Mn and primary chelator COM along time
+                d_com = np.zeros(n_frames, dtype=np.float64)
+                for t in range(n_frames):
+                    # Wrapped COM approx via MIC shift from frame 0
+                    diff = mn_pos_u[t, mi] - chel_com_u[t, prim_ci]
+                    inv_c = np.linalg.inv(traj.cells[t])
+                    frac = diff @ inv_c
+                    frac = np.where(np.asarray(traj.pbc, dtype=bool), frac - np.round(frac), frac)
+                    d_com[t] = float(np.linalg.norm(frac @ traj.cells[t]))
+                mn_chel_dist_t[f"{target_metal}#{mi+1}–Mol#{chelator_mids[prim_ci]}"] = d_com
+                com_dist_mean = float(np.mean(d_com))
+                com_dist_std = float(np.std(d_com, ddof=1)) if n_frames > 1 else 0.0
+                status = (
+                    "persistently_chelated"
+                    if (init_retention_frac >= 0.90 and not transferred_to_new and not dissociated_from_init)
+                    else ("chelator_transferred" if transferred_to_new else "partially_dissociated")
+                )
+            else:
+                init_retention_frac = float("nan")
+                transferred_to_new = bool(len(final_c) > 0)
+                dissociated_from_init = False
+                com_dist_mean = float("nan")
+                com_dist_std = float("nan")
+                status = "captured_by_chelator" if len(final_c) > 0 else "unchelated"
+
+            mn_rmsd_half = float(np.sqrt(max(0.0, msd_mn_atom[half_idx, mi])))
+            mn_records.append({
+                "ion_rank": mi + 1,
+                "atom_index": int(m_idx[mi]),
+                "init_chelator_mols": [int(chelator_mids[c]) for c in sorted(init_c)],
+                "final_chelator_mols": [int(chelator_mids[c]) for c in sorted(final_c)],
+                "mean_denticity": float(np.mean(total_denticity_t[:, mi])),
+                "max_denticity": int(np.max(total_denticity_t[:, mi])),
+                "bound_time_frac": mean_bound_frac,
+                "init_chelator_retention_frac": init_retention_frac,
+                "transferred_to_new_chelator": transferred_to_new,
+                "dissociated_from_initial": dissociated_from_init,
+                "com_dist_mean_A": com_dist_mean,
+                "com_dist_std_A": com_dist_std,
+                "rmsd_at_half_T_A": mn_rmsd_half,
+                "status": status,
+            })
+
+        # Compare chelated Mn vs unchelated Mn MSD
+        def _sub_msd(indices: List[int]) -> Optional[Dict[str, object]]:
+            if not indices:
+                return None
+            sub_a = msd_mn_atom[:, indices]
+            sub_tot = np.mean(sub_a, axis=1)
+            sub_fit = fit_diffusion(
+                lags_ps, sub_tot, msd_atom=sub_a,
+                fit_frac=fit_frac, total_frames=n_frames,
+                auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+            )
+            return {"count": len(indices), "msd_A2": sub_tot, "fit": sub_fit}
+
+        chelated_mn_msd = _sub_msd(chelated_mn_indices)
+        unchelated_mn_msd = _sub_msd(unchelated_mn_indices)
+    else:
+        chelated_mn_msd = None
+        unchelated_mn_msd = None
+
+    # Compare Mn-bound chelators vs free chelators COM MSD
+    bound_ci_list = sorted(bound_chel_ci_set)
+    free_ci_list = [ci for ci in range(n_chel) if ci not in bound_chel_ci_set]
+
+    def _chel_sub_msd(ci_list: List[int]) -> Optional[Dict[str, object]]:
+        if not ci_list:
+            return None
+        sub_a = msd_chel_atom[:, ci_list]
+        sub_tot = np.mean(sub_a, axis=1)
+        sub_fit = fit_diffusion(
+            lags_ps, sub_tot, msd_atom=sub_a,
+            fit_frac=fit_frac, total_frames=n_frames,
+            auto_linear_region=(fit_frac is None), fit_max_lag_frac=fit_max_lag_frac,
+        )
+        return {"count": len(ci_list), "msd_A2": sub_tot, "fit": sub_fit}
+
+    return {
+        "available": True,
+        "chelator_element": chelator_element,
+        "target_metal": target_metal,
+        "rcut_A": float(rcut_A),
+        "n_chelators": n_chel,
+        "chelator_formulas": dict(chel_formulas),
+        "chelator_mol_ids": chelator_mids,
+        "times_ps": traj.times_ps,
+        "lags_ps": lags_ps,
+        "chelator_msd": {
+            "count": n_chel,
+            "msd_total_A2": msd_chel_tot,
+            "msd_std_A2": msd_chel_std,
+            "fit": fit_chel_all,
+            "local_beta": beta_chel,
+        },
+        "bound_chelator_msd": _chel_sub_msd(bound_ci_list),
+        "free_chelator_msd": _chel_sub_msd(free_ci_list),
+        "chelated_metal_msd": chelated_mn_msd,
+        "unchelated_metal_msd": unchelated_mn_msd,
+        "total_denticity_t": total_denticity_t,
+        "mn_chelator_com_dist_t": mn_chel_dist_t,
+        "per_metal": mn_records,
     }
 
 

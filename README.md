@@ -1,5 +1,7 @@
 # MD_ANA — 聚合物/电解质分子动力学后处理与时间演化分析工具
 
+> **详细图表生成逻辑、MSD 线性区判别规范、跨体系对比方法与数据合理性自检清单**，请参阅 [`ANALYSIS_GUIDE.md`](ANALYSIS_GUIDE.md)。
+
 针对基于 ASE + MACE 的 21 步压缩/平衡与成品 MD 工作流（`equil21_fast.py` / `accel.py`）设计的模块化后处理与时间演化分析工具，适配含 `Mn` / `Li` / `Na` / `PF6⁻` / 聚合物基体的体系（如 `PSfinal_equilibrated.xyz`）。
 
 ## 核心分析功能

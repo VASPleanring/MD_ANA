@@ -29,6 +29,7 @@ SPECIES_COLORS = {
     "O": "#FF7F0E",
     "F": "#9467BD",
     "N": "#17BECF",
+    "Chelator": "#8C564B",
 }
 PAIR_COLORS = {
     "Mn-O": "#D62728",
@@ -147,9 +148,13 @@ def plot_energy_evolution(
     return outpath
 
 
-def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str]:
-    """2x2 MSD & Diffusion diagnostic figure:
-      (a) Linear MSD with auto-detected linear region & Einstein fit line
+def plot_msd_diffusion(
+    msd_res: Dict[str, object],
+    outpath: str,
+    chelator_res: Optional[Dict[str, object]] = None,
+) -> Optional[str]:
+    """2x2 MSD & Diffusion diagnostic figure (full 0..T lag curve):
+      (a) Full-range Linear MSD (solid 0..0.5T high-stat, dotted 0.5T..T tail) + Einstein linear fit
       (b) Log-Log MSD with Slope=1 (Fickian) reference
       (c) Local diffusive exponent beta(dt) = d(ln MSD)/d(ln dt) for linear-region identification
       (d) Non-Gaussian parameter alpha_2(t)
@@ -158,10 +163,24 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
         return None
 
     lags = msd_res["lags_ps"]
-    species_map = msd_res["species"]
+    rel_ps = float(msd_res.get("reliable_lag_ps", 0.5 * float(lags[-1]) if len(lags) else 0.0))
+    species_map = dict(msd_res["species"])
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.6))
+    # Optionally overlay Chelator COM MSD alongside ions
+    if chelator_res and chelator_res.get("available") and len(chelator_res.get("lags_ps", [])) == len(lags):
+        cm = chelator_res["chelator_msd"]
+        species_map["Chelator"] = {
+            "msd_total_A2": cm["msd_total_A2"],
+            "fit": cm["fit"],
+            "local_beta": cm.get("local_beta", {}),
+            "ngp_vanhove": {"available": False},
+        }
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.8, 8.6))
     ax_lin, ax_log, ax_beta, ax_ngp = axes.ravel()
+
+    hi_mask = lags <= rel_ps + 1e-9
+    tail_mask = lags >= rel_ps - 1e-9
 
     for sp, data in species_map.items():
         c = SPECIES_COLORS.get(sp, "#333333")
@@ -183,9 +202,11 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
             d_ub = fit.get("D_upper_bound_cm2_per_s", float("nan"))
             d_label = f"{sp}: D≤{d_ub:.2e} cm²/s [{regime}, β={beta_fit:.2f}]"
 
-        ax_lin.plot(lags, msd, color=c, lw=1.9, label=d_label)
+        # Solid line in high-statistics region (0..0.5T), faint dotted in low-statistics tail (0.5T..T)
+        ax_lin.plot(lags[hi_mask], msd[hi_mask], color=c, lw=2.0, label=d_label)
+        if np.sum(tail_mask) > 1:
+            ax_lin.plot(lags[tail_mask], msd[tail_mask], color=c, lw=1.2, ls=":", alpha=0.55)
 
-        # Always draw the Einstein fit line on the selected window whenever slope > 0
         if np.isfinite(fit.get("D_A2_per_ps", float("nan"))) and fit["D_A2_per_ps"] > 0 and np.isfinite(t0_f) and np.isfinite(t1_f):
             mask = (lags >= t0_f) & (lags <= t1_f)
             if np.any(mask):
@@ -195,24 +216,26 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
                     "--",
                     color=c,
                     lw=1.35,
-                    alpha=0.9,
+                    alpha=0.92,
                 )
-                ax_lin.axvspan(t0_f, t1_f, color=c, alpha=0.05)
+                ax_lin.axvspan(t0_f, t1_f, color=c, alpha=0.04)
 
-        pos_m = (lags > 0) & (msd > 0)
-        if np.any(pos_m):
-            b_lbl = f"{sp} (fit [{t0_f:.0f}–{t1_f:.0f} ps], β={beta_fit:.2f})" if np.isfinite(beta_fit) else sp
-            ax_log.loglog(lags[pos_m], msd[pos_m], color=c, lw=1.8, label=b_lbl)
+        pos_hi = hi_mask & (lags > 0) & (msd > 0)
+        pos_tl = tail_mask & (lags > 0) & (msd > 0)
+        if np.any(pos_hi):
+            b_lbl = f"{sp} ([{t0_f:.0f}–{t1_f:.0f} ps], β={beta_fit:.2f})" if np.isfinite(beta_fit) else sp
+            ax_log.loglog(lags[pos_hi], msd[pos_hi], color=c, lw=1.9, label=b_lbl)
+        if np.sum(pos_tl) > 1:
+            ax_log.loglog(lags[pos_tl], msd[pos_tl], color=c, lw=1.1, ls=":", alpha=0.5)
 
         lb = data.get("local_beta", {})
         if len(lb.get("lags_ps", [])) > 1:
-            ax_beta.semilogx(lb["lags_ps"], lb["beta"], color=c, lw=1.7, label=f"{sp} (win β={beta_fit:.2f})")
+            ax_beta.semilogx(lb["lags_ps"], lb["beta"], color=c, lw=1.7, label=f"{sp} (fit β={beta_fit:.2f})")
 
-        ngp = data["ngp_vanhove"]
+        ngp = data.get("ngp_vanhove", {})
         if ngp.get("available"):
             ax_ngp.plot(ngp["lags_ps"], ngp["alpha2"], color=c, label=sp)
 
-    # Reference slope=1 line on log-log plot
     if len(lags) > 2:
         t_ref = np.array([lags[1], lags[-1]])
         y_vals = [d["msd_total_A2"][1] for d in species_map.values() if len(d["msd_total_A2"]) > 1 and d["msd_total_A2"][1] > 0]
@@ -220,19 +243,23 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
             y0 = float(np.median(y_vals))
             ax_log.loglog(t_ref, y0 * (t_ref / t_ref[0]), "k:", lw=1.3, alpha=0.75, label="Slope = 1 (Fickian)")
 
-    max_lag_ps = float(lags[-1]) if len(lags) else 0.0
-    ax_lin.set_title(f"(a) Linear MSD & Einstein Fit (reliable Δt ≤ {max_lag_ps:.0f} ps)")
+    if rel_ps > 0 and rel_ps < float(lags[-1]) - 1e-6:
+        ax_lin.axvline(rel_ps, color="gray", ls="-.", lw=1.0, alpha=0.7, label=f"0.5T ({rel_ps:.0f} ps, high-stat boundary)")
+        ax_log.axvline(rel_ps, color="gray", ls="-.", lw=0.9, alpha=0.6)
+        ax_beta.axvline(rel_ps, color="gray", ls="-.", lw=0.9, alpha=0.6)
+
+    ax_lin.set_title(f"(a) Full-Range MSD (0–{float(lags[-1]):.0f} ps) & Linear Fit")
     ax_lin.set_xlabel("Lag Time Δt (ps)")
     ax_lin.set_ylabel("MSD (Å²)")
     ax_lin.set_ylim(bottom=0.0)
     ax_lin.grid(True, ls="--", alpha=0.3)
-    ax_lin.legend(frameon=False, fontsize=7.8, loc="upper left")
+    ax_lin.legend(frameon=False, fontsize=7.5, loc="upper left")
 
     ax_log.set_title("(b) Log-Log MSD & Diffusive Scaling")
     ax_log.set_xlabel("Lag Time Δt (ps)")
     ax_log.set_ylabel("MSD (Å²)")
     ax_log.grid(True, which="both", ls="--", alpha=0.25)
-    ax_log.legend(frameon=False, fontsize=7.8, loc="upper left")
+    ax_log.legend(frameon=False, fontsize=7.5, loc="upper left")
 
     ax_beta.axhspan(0.85, 1.15, color="#2CA02C", alpha=0.12, label="Fickian linear band (0.85–1.15)")
     ax_beta.axhline(1.0, color="#2CA02C", ls="--", lw=1.1, alpha=0.8)
@@ -243,7 +270,7 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
     ax_beta.set_ylabel("Local Slope β(Δt)")
     ax_beta.set_ylim(-0.2, 1.5)
     ax_beta.grid(True, which="both", ls="--", alpha=0.25)
-    ax_beta.legend(frameon=False, fontsize=7.6, loc="upper right")
+    ax_beta.legend(frameon=False, fontsize=7.4, loc="upper right")
 
     ax_ngp.set_title("(d) Non-Gaussian Parameter α₂(t)")
     ax_ngp.set_xlabel("Lag Time Δt (ps)")
@@ -329,7 +356,6 @@ def plot_rdf_and_evolution(rdf_res: Dict[str, object], outpath_rdf: str, outpath
 
 
 def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) -> str:
-    """Rich 4-panel static coordination & solvation chart when n_frames < 4 (e.g., single snapshot)."""
     pairs = res_data["pairs"]
     speciation = res_data.get("speciation", {})
     n_frames = res_data.get("n_frames", 1)
@@ -567,7 +593,6 @@ def plot_coordination_transfer(coord_res: Dict[str, object], outpath: str) -> Op
     _plot_center_groups(ax_mn, "Mn", "(a)")
     _plot_center_groups(ax_li, "Li", "(b)")
 
-    # (c) Shell Retention / Transfer: Jaccard Similarity J(t) vs t=0
     for cname, cd in centers.items():
         c = SPECIES_COLORS.get(cname, "#333333")
         t_arr = cd["times_ps"]
@@ -587,7 +612,6 @@ def plot_coordination_transfer(coord_res: Dict[str, object], outpath: str) -> Op
     ax_jac.grid(True, ls="--", alpha=0.3)
     ax_jac.legend(frameon=False, fontsize=7.8, loc="lower left")
 
-    # (d) 1st-Half vs 2nd-Half NVT Stationarity Comparison by Chemical Group
     bar_labels, v1_list, v2_list = [], [], []
     for cname in ("Mn", "Li"):
         if cname not in centers:
@@ -611,6 +635,140 @@ def plot_coordination_transfer(coord_res: Dict[str, object], outpath: str) -> Op
         ax_half.legend(frameon=False, fontsize=8.2)
     else:
         ax_half.axis("off")
+
+    fig.tight_layout()
+    fig.savefig(outpath)
+    plt.close(fig)
+    return outpath
+
+
+def plot_chelator_mn_locking(
+    chel_res: Dict[str, object],
+    msd_res: Dict[str, object],
+    outpath: str,
+) -> Optional[str]:
+    """2x2 Molecule-level N-Chelator Mn Locking & Chelator Mobility comparison figure."""
+    if not chel_res.get("available"):
+        return None
+
+    t_arr = chel_res["times_ps"]
+    lags = chel_res["lags_ps"]
+    n_frames = len(t_arr)
+    smooth_win = max(5, min(31, (n_frames // 25) | 1)) if n_frames >= 40 else 1
+    metal = chel_res.get("target_metal", "Mn")
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.8, 8.6))
+    ax_dent, ax_dist, ax_msd, ax_bar = axes.ravel()
+    cmap = plt.cm.tab10
+
+    # (a) Per-Mn denticity with N-chelator molecules over time
+    dent_t = chel_res.get("total_denticity_t")
+    per_m = chel_res.get("per_metal", [])
+    if dent_t is not None and dent_t.shape[1] > 0:
+        for mi in range(dent_t.shape[1]):
+            col = cmap(mi % 10)
+            y = dent_t[:, mi].astype(np.float64)
+            rec = per_m[mi]
+            lbl = f"{metal}#{mi+1} (avg={rec['mean_denticity']:.1f}, {rec['status']})"
+            if smooth_win > 1:
+                ax_dent.plot(t_arr, y, color=col, alpha=0.25, lw=0.8)
+                ax_dent.plot(t_arr, _rolling_mean(y, smooth_win), color=col, lw=1.9, label=lbl)
+            else:
+                ax_dent.plot(t_arr, y, color=col, lw=1.8, label=lbl)
+        ax_dent.set_title(f"(a) {metal}–Chelator Donor Denticity Evolution")
+        ax_dent.set_xlabel("Time (ps)")
+        ax_dent.set_ylabel("Bound Chelator Donor Atoms")
+        ax_dent.grid(True, ls="--", alpha=0.3)
+        ax_dent.legend(frameon=False, fontsize=7.6)
+    else:
+        ax_dent.axis("off")
+
+    # (b) Mn - Primary Initial Chelator COM distance over time
+    dist_map = chel_res.get("mn_chelator_com_dist_t", {})
+    if dist_map:
+        for di, (k, d_arr) in enumerate(dist_map.items()):
+            col = cmap(di % 10)
+            if smooth_win > 1:
+                ax_dist.plot(t_arr, d_arr, color=col, alpha=0.25, lw=0.8)
+                ax_dist.plot(t_arr, _rolling_mean(d_arr, smooth_win), color=col, lw=1.9,
+                             label=f"{k} ({np.mean(d_arr):.2f}±{np.std(d_arr):.2f} Å)")
+            else:
+                ax_dist.plot(t_arr, d_arr, color=col, lw=1.8, label=f"{k} ({np.mean(d_arr):.2f} Å)")
+        ax_dist.set_title(f"(b) {metal}–Initial Chelator COM Distance (Locking Test)")
+        ax_dist.set_xlabel("Time (ps)")
+        ax_dist.set_ylabel("Distance |r_Mn - r_Chel_COM| (Å)")
+        ax_dist.grid(True, ls="--", alpha=0.3)
+        ax_dist.legend(frameon=False, fontsize=7.6)
+    else:
+        ax_dist.text(0.5, 0.5, f"No initially chelated {metal} ions", ha="center", va="center", transform=ax_dist.transAxes)
+        ax_dist.set_title(f"(b) {metal}–Initial Chelator COM Distance")
+
+    # (c) Mobility Comparison MSD: Chelated Mn vs Unchelated Mn vs Chelator COM (bound/free) vs Li
+    half_idx = max(2, len(lags) // 2)
+    curves = []
+    if chel_res.get("chelated_metal_msd"):
+        cm = chel_res["chelated_metal_msd"]
+        curves.append((f"{metal} chelated (N={cm['count']})", cm["msd_A2"], "#D62728", "-"))
+    if chel_res.get("unchelated_metal_msd"):
+        um = chel_res["unchelated_metal_msd"]
+        curves.append((f"{metal} unchelated (N={um['count']})", um["msd_A2"], "#FF7F0E", "--"))
+    cm_all = chel_res["chelator_msd"]
+    curves.append((f"Chelator COM all (N={cm_all['count']})", cm_all["msd_total_A2"], "#8C564B", "-"))
+    if chel_res.get("bound_chelator_msd"):
+        bc = chel_res["bound_chelator_msd"]
+        curves.append((f"Chelator Mn-bound (N={bc['count']})", bc["msd_A2"], "#9467BD", "-."))
+    if chel_res.get("free_chelator_msd"):
+        fc = chel_res["free_chelator_msd"]
+        curves.append((f"Chelator free (N={fc['count']})", fc["msd_A2"], "#17BECF", ":"))
+    if msd_res.get("available") and "Li" in msd_res.get("species", {}):
+        curves.append(("Li+ (reference)", msd_res["species"]["Li"]["msd_total_A2"], "#1F77B4", "-"))
+
+    for lbl, y_msd, col, ls in curves:
+        if len(y_msd) == len(lags):
+            ax_msd.plot(lags[:half_idx], y_msd[:half_idx], color=col, ls=ls, lw=1.9, label=lbl)
+            ax_msd.plot(lags[half_idx - 1:], y_msd[half_idx - 1:], color=col, ls=":", lw=1.0, alpha=0.45)
+    ax_msd.axvline(lags[half_idx - 1], color="gray", ls="-.", lw=0.9, alpha=0.6)
+    ax_msd.set_title("(c) Mobility Comparison: Chelated vs Free Mn & Chelator COM")
+    ax_msd.set_xlabel("Lag Time Δt (ps)")
+    ax_msd.set_ylabel("MSD (Å²)")
+    ax_msd.set_ylim(bottom=0.0)
+    ax_msd.grid(True, ls="--", alpha=0.3)
+    ax_msd.legend(frameon=False, fontsize=7.5, loc="upper left")
+
+    # (d) Bar chart comparing RMSD at 0.5T
+    bar_names, bar_rmsd, bar_cols = [], [], []
+    if chel_res.get("chelated_metal_msd"):
+        bar_names.append(f"{metal}\n(chelated)")
+        bar_rmsd.append(chel_res["chelated_metal_msd"]["fit"]["rmsd_max_reliable_A"])
+        bar_cols.append("#D62728")
+    if chel_res.get("unchelated_metal_msd"):
+        bar_names.append(f"{metal}\n(free)")
+        bar_rmsd.append(chel_res["unchelated_metal_msd"]["fit"]["rmsd_max_reliable_A"])
+        bar_cols.append("#FF7F0E")
+    bar_names.append("Chelator\n(all COM)")
+    bar_rmsd.append(cm_all["fit"]["rmsd_max_reliable_A"])
+    bar_cols.append("#8C564B")
+    if chel_res.get("free_chelator_msd"):
+        bar_names.append("Chelator\n(free)")
+        bar_rmsd.append(chel_res["free_chelator_msd"]["fit"]["rmsd_max_reliable_A"])
+        bar_cols.append("#17BECF")
+    if msd_res.get("available"):
+        for sp_k in ("Li", "Na"):
+            if sp_k in msd_res.get("species", {}):
+                bar_names.append(sp_k)
+                bar_rmsd.append(msd_res["species"][sp_k]["fit"]["rmsd_max_reliable_A"])
+                bar_cols.append(SPECIES_COLORS.get(sp_k, "#1F77B4"))
+
+    xb = np.arange(len(bar_names))
+    bars = ax_bar.bar(xb, bar_rmsd, color=bar_cols, alpha=0.88, edgecolor="black", lw=0.7)
+    for bar, val in zip(bars, bar_rmsd):
+        ax_bar.text(bar.get_x() + bar.get_width() / 2.0, val + 0.02, f"{val:.2f} Å", ha="center", va="bottom", fontsize=8)
+    ax_bar.set_xticks(xb)
+    ax_bar.set_xticklabels(bar_names, fontsize=8)
+    ax_bar.set_ylabel("RMSD at Δt = 0.5T (Å)")
+    ax_bar.set_ylim(0, max(bar_rmsd) * 1.25 if bar_rmsd else 2.0)
+    ax_bar.set_title("(d) Displacement Mobility Comparison (RMSD at 0.5T)")
+    ax_bar.grid(True, axis="y", ls="--", alpha=0.3)
 
     fig.tight_layout()
     fig.savefig(outpath)

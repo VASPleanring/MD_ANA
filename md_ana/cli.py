@@ -1,4 +1,4 @@
-"""Command-line interface and report generator for md_ana."""
+"""Command-line interface, report generator, and res.out validity summary for md_ana."""
 from __future__ import annotations
 
 import argparse
@@ -10,11 +10,16 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from .coordination import analyze_coordination_evolution, check_nvt_stationarity
+from .coordination import (
+    analyze_chelator_chelation_and_mobility,
+    analyze_coordination_evolution,
+    check_nvt_stationarity,
+)
 from .energy import analyze_energy_evolution
 from .io import Trajectory, load_equil21_logs, load_trajectory, unwrap_positions
 from .msd import analyze_msd_diffusion
 from .plotting import (
+    plot_chelator_mn_locking,
     plot_coordination_transfer,
     plot_energy_evolution,
     plot_msd_diffusion,
@@ -100,6 +105,7 @@ def _write_csv_tables(
     rdf_res: Dict,
     res_data: Dict,
     coord_res: Dict,
+    chel_res: Dict,
 ) -> List[str]:
     csv_dir = os.path.join(outdir, "tables")
     os.makedirs(csv_dir, exist_ok=True)
@@ -115,6 +121,9 @@ def _write_csv_tables(
         for sp, data in msd_res["species"].items():
             df_msd[f"MSD_{sp}_A2"] = data["msd_total_A2"]
             df_msd[f"MSD_{sp}_std_A2"] = data["msd_std_A2"]
+        if chel_res.get("available") and len(chel_res.get("lags_ps", [])) == len(df_msd):
+            df_msd["MSD_Chelator_COM_A2"] = chel_res["chelator_msd"]["msd_total_A2"]
+            df_msd["MSD_Chelator_COM_std_A2"] = chel_res["chelator_msd"]["msd_std_A2"]
         p = os.path.join(csv_dir, "msd_curves.csv")
         df_msd.to_csv(p, index=False)
         written.append(p)
@@ -173,6 +182,7 @@ def _write_markdown_report(
     rdf_res: Dict,
     res_data: Dict,
     coord_res: Dict,
+    chel_res: Dict,
     stationarity_res: Dict,
     figures: List[str],
 ) -> str:
@@ -211,11 +221,14 @@ def _write_markdown_report(
     lines.append("")
 
     # 3. MSD & Diffusion
-    lines.append("## 3. Mn / Li 均方位移 (MSD)、线性区判别与扩散系数")
+    lines.append("## 3. 均方位移 (MSD)、线性区判别与扩散系数")
     if msd_res.get("available") and msd_res.get("species"):
-        lines.append(f"- 可靠滞后时间窗口: **0 – {msd_res.get('max_lag_ps', 0):.1f} ps** (总轨迹的 {int(msd_res.get('max_lag_frac', 0.5)*100)}%，已截断尾部高噪声滞后)")
+        lines.append(
+            f"- 滞后曲线范围: **0 – {msd_res.get('max_lag_ps', 0):.1f} ps**（全部 NVT 帧均参与多时间原点平均；"
+            f"自动线性区搜索上限 {int(msd_res.get('fit_max_lag_frac', 0.75)*100)}%T，采用时间原点加权拟合）"
+        )
         lines.append("")
-        lines.append("| 物种 | 原子数 | 传输机制 | 拟合窗口 (ps) | RMSD (Å) | D (cm²/s) | D_上限 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) |")
+        lines.append("| 物种 | 数量 | 传输机制 | 拟合窗口 (ps) | RMSD@0.5T (Å) | D (cm²/s) | D_上限 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) |")
         lines.append("|---|---:|---|---|---:|---:|---:|---:|---:|---:|")
         any_non_diff = False
         for sp, d in msd_res["species"].items():
@@ -231,9 +244,18 @@ def _write_markdown_report(
                 f"| **{sp}** | {d['count']} | `{regime}` | {win_str} | {rmsd_val:.2f} | {d_str} | "
                 f"{d_ub:.2e} | {f['r2']:.4f} | {f['beta_loglog']:.2f} | {d['sigma_NE_mS_cm']:.4f} |"
             )
+        if chel_res.get("available"):
+            cf = chel_res["chelator_msd"]["fit"]
+            c_win = f"{cf['fit_t_start_ps']:.1f}–{cf['fit_t_end_ps']:.1f}" if np.isfinite(cf.get("fit_t_start_ps", float("nan"))) else "N/A"
+            c_dstr = f"{cf['D_cm2_per_s']:.3e}" if cf.get("is_diffusive", False) else f"{cf['D_cm2_per_s']:.2e} (表观)"
+            lines.append(
+                f"| **Chelator COM** | {chel_res['n_chelators']} | `{cf['regime']}` | {c_win} | "
+                f"{cf['rmsd_max_reliable_A']:.2f} | {c_dstr} | {cf['D_upper_bound_cm2_per_s']:.2e} | "
+                f"{cf['r2']:.4f} | {cf['beta_loglog']:.2f} | — |"
+            )
         lines.append(f"\n- 估算总 Nernst-Einstein 离子电导率 ({msd_res['temperature_K']:.1f} K): **{msd_res['sigma_NE_total_mS_cm']:.4f} mS/cm**")
         if any_non_diff:
-            lines.append("- **线性区判别说明**: 详见 `02_msd_diffusion.png` 子图 (c) 的局部斜率 β(Δt) 曲线。当 β < 0.85 或 RMSD < 1 Å 时，离子处于 `caged`（溶剂化笼局域振动）或 `subdiffusive`（亚扩散）状态，表中的 `D (表观)` 与 `D_上限 = MSD(t_max)/(6 t_max)` 仅反映当前时长内的表观迁移上限；要获得严格 Fickian 扩散系数需 β(Δt) 稳定落入 0.85–1.15 区间。")
+            lines.append("- **线性区判别说明**: 详见 `02_msd_diffusion.png` 子图 (c) 的局部斜率 β(Δt) 曲线。当 β < 0.85 或 RMSD < 1 Å 时，离子处于 `caged`（溶剂化笼局域振动）或 `subdiffusive`（亚扩散）状态，表中的 `D (表观)` 与 `D_上限 = MSD(0.5T)/(3T)` 反映当前时长内的表观迁移能力。")
     else:
         lines.append(f"- 跳过 MSD 分析（{msd_res.get('reason', '帧数不足')}）。")
     lines.append("")
@@ -252,16 +274,14 @@ def _write_markdown_report(
     # 5. Residence Time & Solvation
     lines.append("## 5. Mn / Li 停留时间与溶剂化壳层演化")
     if res_data.get("available") and res_data.get("pairs"):
-        lines.append(f"- 可靠自相关滞后窗口: **0 – {res_data.get('max_lag_ps', 0):.1f} ps** (当窗口末端存活率 C > 0.85 时标记为强配位锁定态 `> T_max`，避免 KWW 失真外推)")
+        lines.append(f"- 可靠自相关滞后窗口: **0 – {res_data.get('max_lag_ps', 0):.1f} ps** (窗口末端存活率 C > 0.85 标记为强配位锁定态 `> T_max`)")
         lines.append("")
         lines.append("| 配位对 | 截断半径 (Å) | 平均 CN | 间歇 ⟨τ_I⟩ (ps) | 连续 ⟨τ_C⟩ (ps) | 平均驻留时长 (ps) | 配体交换速率 (/ps) |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for pname, p in res_data["pairs"].items():
-            tau_i_str = _format_tau_md(p["fit_intermittent"])
-            tau_c_str = _format_tau_md(p["fit_continuous"])
             lines.append(
                 f"| **{pname}** | {p['cutoff_A']:.2f} | {p['cn_mean']:.2f} ± {p['cn_std']:.2f} | "
-                f"{tau_i_str} | {tau_c_str} | "
+                f"{_format_tau_md(p['fit_intermittent'])} | {_format_tau_md(p['fit_continuous'])} | "
                 f"{p['dwell_stats']['mean_dwell_ps']:.2f} | {p['exchange_rate_per_ps']:.4f} |"
             )
         if res_data.get("speciation"):
@@ -297,33 +317,178 @@ def _write_markdown_report(
                     f"| `{grp}` | {gs['mean']:.2f} ± {gs['std']:.2f} | {gs['first_half_mean']:.2f} | "
                     f"{gs['second_half_mean']:.2f} | {gs['delta_2nd_minus_1st']:+.2f} |"
                 )
-            # Show per-ion table when <= 10 ions (e.g., all 4 Mn ions)
-            if len(cd["per_ion"]) <= 10:
-                lines.append("")
-                lines.append(f"| {cname} 编号 | 初始 CN → 末态 CN | 保留/脱离/新增 | 相似度 J | 是否转移 | 末态配位组成 |")
-                lines.append("|---|---:|---:|---:|---|---|")
-                for rec in cd["per_ion"]:
-                    comp_str = ", ".join(f"{k}:{v}" for k, v in sorted(rec["final_groups"].items()))
-                    lines.append(
-                        f"| {cname} #{rec['ion_rank']} | {rec['cn_init']} → {rec['cn_final']} | "
-                        f"{rec['n_retained']}/{rec['n_lost']}/{rec['n_gained']} | {rec['jaccard_init_final']:.2f} | "
-                        f"{'是' if rec['transferred'] else '否'} | {comp_str} |"
-                    )
             lines.append("")
-    else:
-        lines.append("- 未检测到可配位基团。")
+
+    # 7. N-Chelator Locking & Mobility
+    lines.append("## 7. 含 N 螯合剂分子对 Mn 的持续螯合限制与自身迁移能力")
+    if chel_res.get("available"):
+        lines.append(f"- 识别到的含 N 螯合剂分子: **{chel_res['n_chelators']} 个** `{chel_res['chelator_formulas']}` (配位判据 ≤ {chel_res['rcut_A']:.2f} Å)")
+        cf = chel_res["chelator_msd"]["fit"]
+        lines.append(
+            f"- **螯合剂自身迁移能力 (COM)**: RMSD@0.5T = **{cf['rmsd_max_reliable_A']:.2f} Å**, "
+            f"D = **{cf['D_cm2_per_s']:.2e} cm²/s** (D_上限 = {cf['D_upper_bound_cm2_per_s']:.2e} cm²/s, β={cf['beta_loglog']:.2f}, `{cf['regime']}`)"
+        )
+        if chel_res.get("bound_chelator_msd"):
+            bf = chel_res["bound_chelator_msd"]["fit"]
+            lines.append(f"  - 与 Mn 结合的螯合剂 (N={chel_res['bound_chelator_msd']['count']}): RMSD@0.5T = **{bf['rmsd_max_reliable_A']:.2f} Å**, D = {bf['D_cm2_per_s']:.2e} cm²/s")
+        if chel_res.get("free_chelator_msd"):
+            ff = chel_res["free_chelator_msd"]["fit"]
+            lines.append(f"  - 未结合 Mn 的游离螯合剂 (N={chel_res['free_chelator_msd']['count']}): RMSD@0.5T = **{ff['rmsd_max_reliable_A']:.2f} Å**, D = {ff['D_cm2_per_s']:.2e} cm²/s")
+        if chel_res.get("chelated_metal_msd"):
+            cm = chel_res["chelated_metal_msd"]
+            lines.append(f"- **被螯合 Mn (N={cm['count']})**: RMSD@0.5T = **{cm['fit']['rmsd_max_reliable_A']:.2f} Å**, D = {cm['fit']['D_cm2_per_s']:.2e} cm²/s")
+        if chel_res.get("unchelated_metal_msd"):
+            um = chel_res["unchelated_metal_msd"]
+            lines.append(f"- **未被螯合 Mn (N={um['count']})**: RMSD@0.5T = **{um['fit']['rmsd_max_reliable_A']:.2f} Å**, D = {um['fit']['D_cm2_per_s']:.2e} cm²/s")
         lines.append("")
+        lines.append("| Mn 编号 | 初始螯合剂 Mol# | 末态螯合剂 Mol# | 平均配位齿数 | 初始螯合保留率 | Mn–螯合剂 COM 距 (Å) | RMSD@0.5T (Å) | 状态判断 |")
+        lines.append("|---|---|---|---:|---:|---:|---:|---|")
+        for rec in chel_res.get("per_metal", []):
+            ret_s = f"{rec['init_chelator_retention_frac']*100:.1f}%" if np.isfinite(rec["init_chelator_retention_frac"]) else "—"
+            dist_s = f"{rec['com_dist_mean_A']:.2f}±{rec['com_dist_std_A']:.2f}" if np.isfinite(rec["com_dist_mean_A"]) else "—"
+            lines.append(
+                f"| Mn #{rec['ion_rank']} | {rec['init_chelator_mols'] or '无'} | {rec['final_chelator_mols'] or '无'} | "
+                f"{rec['mean_denticity']:.2f} (max {rec['max_denticity']}) | {ret_s} | {dist_s} | "
+                f"{rec['rmsd_at_half_T_A']:.2f} | `{rec['status']}` |"
+            )
+    else:
+        lines.append(f"- 未检测到含 N 螯合剂分子（{chel_res.get('reason', '')}）。")
+    lines.append("")
 
     if figures:
-        lines.append("## 7. 生成图表")
+        lines.append("## 8. 生成图表")
         for fig_path in figures:
-            rel = os.path.basename(fig_path)
-            lines.append(f"- `{rel}`")
+            lines.append(f"- `{os.path.basename(fig_path)}`")
 
     report_path = os.path.join(outdir, "analysis_report.md")
     with open(report_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     return report_path
+
+
+def _build_res_out_summary(
+    traj_info: Dict,
+    energy_res: Dict,
+    stationarity_res: Dict,
+    msd_res: Dict,
+    rdf_res: Dict,
+    res_data: Dict,
+    coord_res: Dict,
+    chel_res: Dict,
+    outdir: str,
+) -> str:
+    """Build structured Chinese executive summary & data-validity audit for stdout and res.out."""
+    out: List[str] = [
+        "=" * 78,
+        "                 MD_ANA 分析关键结果与数据合理性诊断报告 (res.out)",
+        "=" * 78,
+        f"[1. 轨迹概览]",
+        f"  来源: {traj_info.get('source')}",
+        f"  帧数: {traj_info.get('n_frames')} / {traj_info.get('n_frames_total')} | 原子数: {traj_info.get('n_atoms')} | "
+        f"时间: {traj_info.get('t_start_ps', 0):.2f} ~ {traj_info.get('t_end_ps', 0):.2f} ps (dt = {traj_info.get('dt_ps', 0):.3f} ps)",
+        "",
+    ]
+
+    warnings: List[str] = []
+    # 2. Energy & NVT Stationarity
+    out.append("[2. 能量与 NVT 平稳性检查]")
+    if energy_res.get("available"):
+        tm = energy_res["summary"].get("tail_metrics", {})
+        if "E_per_atom_eV" in tm:
+            out.append(f"  单原子势能 (尾部均值±标准差): {tm['E_per_atom_eV']['mean']:.5f} ± {tm['E_per_atom_eV']['std']:.5f} eV/atom (漂移 {tm['E_per_atom_eV']['drift_per_ps']:+.2e} /ps)")
+        if "T_K" in tm:
+            out.append(f"  温度 (尾部均值±标准差):       {tm['T_K']['mean']:.2f} ± {tm['T_K']['std']:.2f} K")
+    if stationarity_res.get("available") and stationarity_res.get("metrics"):
+        for k, m in stationarity_res["metrics"].items():
+            out.append(f"  前后半段 {m['label']:22s}: 前半={m['first_half_mean']:.4g}, 后半={m['second_half_mean']:.4g}, 变化={m['delta']:+.4g}")
+        for note in stationarity_res.get("notes", []):
+            out.append(f"  -> {note}")
+            if "仍在弛豫" in note or "仍在缓慢重组" in note:
+                warnings.append(note)
+    out.append("")
+
+    # 3. MSD & Diffusion
+    out.append("[3. MSD 线性区判别与扩散系数 (含螯合剂 COM)]")
+    if msd_res.get("available") and msd_res.get("species"):
+        for sp, d in msd_res["species"].items():
+            f = d["fit"]
+            tag = "Fickian线性" if f["is_diffusive"] else f"非Fickian/{f['regime']}"
+            out.append(
+                f"  {sp:8s} (N={d['count']:2d}): D={f['D_cm2_per_s']:.2e} cm²/s (上限 {f['D_upper_bound_cm2_per_s']:.2e}), "
+                f"拟合区 [{f['fit_t_start_ps']:.1f}–{f['fit_t_end_ps']:.1f} ps], β={f['beta_loglog']:.2f}, R²={f['r2']:.3f}, "
+                f"RMSD@0.5T={f['rmsd_max_reliable_A']:.2f} Å  [{tag}]"
+            )
+            if not f["is_diffusive"]:
+                warnings.append(f"{sp} 处于 {f['regime']} 状态 (β={f['beta_loglog']:.2f}, RMSD={f['rmsd_max_reliable_A']:.2f} Å)，当前 D 仅为表观值/上限。")
+        if chel_res.get("available"):
+            cf = chel_res["chelator_msd"]["fit"]
+            out.append(
+                f"  Chelator (N={chel_res['n_chelators']:2d}): D={cf['D_cm2_per_s']:.2e} cm²/s (上限 {cf['D_upper_bound_cm2_per_s']:.2e}), "
+                f"拟合区 [{cf['fit_t_start_ps']:.1f}–{cf['fit_t_end_ps']:.1f} ps], β={cf['beta_loglog']:.2f}, R²={cf['r2']:.3f}, "
+                f"RMSD@0.5T={cf['rmsd_max_reliable_A']:.2f} Å  [{cf['regime']}]"
+            )
+    else:
+        out.append(f"  跳过 MSD ({msd_res.get('reason', '帧数不足')})")
+    out.append("")
+
+    # 4. RDF & Residence
+    out.append("[4. 关键配位与停留时间]")
+    if res_data.get("available") and res_data.get("pairs"):
+        for pname, p in res_data["pairs"].items():
+            out.append(
+                f"  {pname:6s}: CN={p['cn_mean']:.2f}±{p['cn_std']:.2f} (rcut={p['cutoff_A']:.2f}Å) | "
+                f"⟨τ_I⟩={_format_tau_md(p['fit_intermittent']):16s} | ⟨τ_C⟩={_format_tau_md(p['fit_continuous']):16s} | 交换率={p['exchange_rate_per_ps']:.4f}/ps"
+            )
+    out.append("")
+
+    # 5. Chelator-Mn Locking & Transfer
+    out.append("[5. 含 N 螯合剂对 Mn 的持续螯合与配位转移结论]")
+    if chel_res.get("available"):
+        per_m = chel_res.get("per_metal", [])
+        n_init_chel = sum(1 for r in per_m if r["init_chelator_mols"])
+        n_persist = sum(1 for r in per_m if r["status"] == "persistently_chelated")
+        n_trans = sum(1 for r in per_m if r["transferred_to_new_chelator"])
+        out.append(
+            f"  螯合剂分子数: {chel_res['n_chelators']} {chel_res['chelator_formulas']} | "
+            f"初始被螯合 Mn: {n_init_chel}/{len(per_m)} | 持续锁定同一初始螯合剂: {n_persist}/{n_init_chel} | 转移至新螯合剂: {n_trans}"
+        )
+        for rec in per_m:
+            ret_s = f"{rec['init_chelator_retention_frac']*100:.1f}%" if np.isfinite(rec["init_chelator_retention_frac"]) else "—"
+            out.append(
+                f"  Mn#{rec['ion_rank']}: 初始Mol{rec['init_chelator_mols']} -> 末态Mol{rec['final_chelator_mols']} | "
+                f"平均齿数={rec['mean_denticity']:.2f} | 保留率={ret_s} | RMSD@0.5T={rec['rmsd_at_half_T_A']:.2f} Å | {rec['status']}"
+            )
+        if chel_res.get("chelated_metal_msd") and chel_res.get("unchelated_metal_msd"):
+            r_c = chel_res["chelated_metal_msd"]["fit"]["rmsd_max_reliable_A"]
+            r_u = chel_res["unchelated_metal_msd"]["fit"]["rmsd_max_reliable_A"]
+            verdict = "被螯合 Mn 迁移明显受限" if r_c < r_u * 0.9 else ("两者均处于高度受限笼态" if max(r_c, r_u) < 1.0 else "被螯合 Mn 未显著低于游离 Mn")
+            out.append(f"  对比: 被螯合 Mn RMSD={r_c:.2f} Å vs 未螯合 Mn RMSD={r_u:.2f} Å  ==> {verdict}")
+    else:
+        out.append(f"  无含 N 螯合剂分子数据 ({chel_res.get('reason', '')})")
+    out.append("")
+
+    # 6. Coordination Transfer summary for Mn & Li
+    if coord_res.get("available") and coord_res.get("centers"):
+        out.append("[6. Mn / Li 化学基团配位转移概览]")
+        for cname, cd in coord_res["centers"].items():
+            top3 = ", ".join(f"{g}:{gs['mean']:.2f}" for g, gs in sorted(cd["group_summary"].items(), key=lambda kv: -kv[1]["mean"])[:4])
+            out.append(
+                f"  {cname}: 总CN={cd['total_cn_mean']:.2f} ({top3}) | "
+                f"壳层相似度 J={cd['jaccard_init_final_mean']:.2f} | 净转移离子={cd['n_ions_transferred']}/{cd['count']} ({cd['transfer_status']})"
+            )
+        out.append("")
+
+    # 7. Data Validity Verdict
+    out.append("[7. 数据合理性综合判定]")
+    if not warnings:
+        out.append("  [合理 / PASS] 热力学平稳、采样充分、各项指标均处于统计可靠区间。")
+    else:
+        out.append("  [部分受限 / 注意以下事项]:")
+        for wi, w in enumerate(warnings, 1):
+            out.append(f"    {wi}. {w}")
+    out.append(f"  输出目录: {os.path.abspath(outdir)}")
+    out.append("=" * 78)
+    return "\n".join(out) + "\n"
 
 
 def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_res: Dict, res_data: Dict, figures: List[str]) -> str:
@@ -336,12 +501,6 @@ def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_
         f"Residence ACF available: {int(res_data.get('n_frames', 0)) >= 4}",
         f"Figures generated: {[os.path.basename(x) for x in figures]}",
     ]
-    if traj_info.get("n_frames", 0) < 4 and os.path.isfile(traj_arg):
-        parent = os.path.dirname(os.path.abspath(traj_arg))
-        sibs = sorted(f for f in os.listdir(parent) if f.endswith((".xyz", ".extxyz", ".traj", ".csv")))
-        lines.append(f"Parent directory: {parent}")
-        lines.append(f"Sibling trajectory/csv files: {sibs}")
-        lines.append("HINT: Single-frame snapshot detected. For dynamic MSD & residence C(t), pass a multi-frame trajectory (e.g., generated by run_prod_md.py) or pass the 21step_out directory directly.")
     diag_path = os.path.join(outdir, "diagnostic_feedback.txt")
     with open(diag_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -349,7 +508,6 @@ def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_
 
 
 def _discover_timeseries(traj_arg: str, explicit_ts: Optional[str]) -> Optional[str]:
-    """Find timeseries CSV automatically when --timeseries is omitted."""
     if explicit_ts:
         return explicit_ts
     if os.path.isdir(traj_arg):
@@ -369,7 +527,7 @@ def parse_args(argv=None):
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--traj", required=True, help="轨迹文件 (.xyz/.extxyz/.traj) 或 equil21_fast.py 输出目录")
-    p.add_argument("--timeseries", default=None, help="equil21_fast.py/run_prod_md.py 的 timeseries.csv 或其所在目录 (留空将自动检测同目录)")
+    p.add_argument("--timeseries", default=None, help="equil21_fast.py/run_prod_md.py 的 timeseries.csv 或其所在目录 (留空自动检测)")
     p.add_argument("--outdir", default="md_analysis_out", help="分析结果输出目录")
     p.add_argument("--dt-frame-ps", type=float, default=1.0, help="轨迹相邻两帧时间间隔 (ps, 仅当轨迹不含时间戳时使用)")
     p.add_argument("--start", type=int, default=0, help="起始帧索引")
@@ -378,13 +536,16 @@ def parse_args(argv=None):
     p.add_argument("--equil-skip-frac", type=float, default=0.0, help="跳过轨迹前段弛豫比例 (如 0.5 表示仅用后半段统计 MSD/RDF/配位)")
     p.add_argument("--species", default="Mn,Li,Na", help="MSD 扩散分析的目标物种 (逗号分隔)")
     p.add_argument("--coord-centers", default="Mn,Li", help="化学配位环境与转移追踪的中心离子 (逗号分隔)")
+    p.add_argument("--chelator-element", default="N", help="识别螯合剂分子的特征元素 (默认 N)")
+    p.add_argument("--chelator-cutoff", type=float, default=2.80, help="螯合剂供体原子与 Mn 的配位截断半径 (Å)")
     p.add_argument("--rdf-pairs", default=None, help="RDF 原子对, 如 'Mn-O,Mn-F,Li-O,Li-F'")
     p.add_argument("--residence-pairs", default="Mn-O,Mn-F,Mn-N,Li-O,Li-F,Li-N", help="停留时间分析配位对")
     p.add_argument("--cutoffs", default=None, help="手动指定截断半径 (Å), 如 'Mn-O:2.75,Li-O:2.65'")
     p.add_argument("--r-max", type=float, default=10.0, help="RDF 最大截断半径 (Å)")
     p.add_argument("--dr", type=float, default=0.05, help="RDF 径向步长 (Å)")
-    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=None, help="手动指定 MSD 拟合区间比例 (默认留空=自动搜索最佳线性区)")
-    p.add_argument("--max-lag-frac", type=float, default=0.5, help="MSD 与停留时间自相关函数的最大可靠滞后比例 (默认 0.5)")
+    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=None, help="手动指定 MSD 拟合区间比例 (默认留空=在 0..fit-max-lag-frac 内自动搜索最佳线性区)")
+    p.add_argument("--fit-max-lag-frac", type=float, default=0.75, help="MSD 自动搜索线性区的最大滞后比例 (默认 0.75, 全曲线仍展示 0..1.0T)")
+    p.add_argument("--max-lag-frac", type=float, default=0.5, help="停留时间自相关函数 C(t) 的最大可靠滞后比例 (默认 0.5)")
     p.add_argument("--temperature", type=float, default=298.0, help="温度 (K), 用于 Nernst-Einstein 电导率估算")
     p.add_argument("--grace-frames", type=int, default=1, help="连续停留时间容忍短暂断开的帧数 (消除热抖动)")
     p.add_argument("--no-remove-com", action="store_true", help="关闭质心漂移扣除")
@@ -425,7 +586,7 @@ def main(argv=None) -> int:
     }
     print(f"[md_ana] Loaded {traj.n_frames} frames, {traj.n_atoms} atoms, composition={comp}")
 
-    # 1. Energy & thermodynamics (always analyzed on full trajectory so equilibration drift is visible)
+    # 1. Energy & thermodynamics
     ts_df = None
     ts_src = _discover_timeseries(args.traj, args.timeseries)
     if ts_src:
@@ -435,7 +596,7 @@ def main(argv=None) -> int:
             print(f"[md_ana] Loaded timeseries log: {ts_src} ({len(ts_df)} rows)")
     energy_res = analyze_energy_evolution(ts_df=ts_df, traj=traj_full, n_atoms=traj_full.n_atoms)
 
-    # 2. MSD & Diffusion (auto linear-region detection unless --msd-fit-frac is explicitly set)
+    # 2. MSD & Diffusion (full 0..T lag curve + weighted auto linear-region search)
     species_list = [s.strip() for s in args.species.split(",") if s.strip()]
     unwrapped = unwrap_positions(traj, remove_com=not args.no_remove_com) if traj.n_frames >= 2 else None
     msd_res = analyze_msd_diffusion(
@@ -443,7 +604,8 @@ def main(argv=None) -> int:
         species_list=species_list,
         remove_com=not args.no_remove_com,
         fit_frac=tuple(args.msd_fit_frac) if args.msd_fit_frac is not None else None,
-        max_lag_frac=args.max_lag_frac,
+        max_lag_frac=1.0,
+        fit_max_lag_frac=args.fit_max_lag_frac,
         temperature_K=args.temperature,
         n_windows=args.msd_windows,
         unwrapped=unwrapped,
@@ -466,13 +628,22 @@ def main(argv=None) -> int:
         max_lag_frac=args.max_lag_frac,
     )
 
-    # 5. Chemical-environment evolution, ligand transfer, and 1st/2nd-half NVT stationarity
+    # 5. Chemical-environment evolution, N-chelator Mn locking & mobility, and NVT stationarity
     coord_centers = [s.strip() for s in args.coord_centers.split(",") if s.strip()]
     coord_res = analyze_coordination_evolution(
         traj_full,
         centers=coord_centers,
         cutoffs=manual_cutoffs,
         rdf_results=rdf_res,
+    )
+    chel_res = analyze_chelator_chelation_and_mobility(
+        traj,
+        unwrapped=unwrapped,
+        chelator_element=args.chelator_element,
+        target_metal="Mn",
+        rcut_A=args.chelator_cutoff,
+        fit_frac=tuple(args.msd_fit_frac) if args.msd_fit_frac is not None else None,
+        fit_max_lag_frac=args.fit_max_lag_frac,
     )
     stationarity_res = check_nvt_stationarity(energy_res, coord_res, traj_full)
 
@@ -483,9 +654,10 @@ def main(argv=None) -> int:
     prod_start_ps = float(traj.times_ps[0]) if skip_idx > 0 else None
     for p_out in [
         plot_energy_evolution(energy_res, os.path.join(fig_dir, "01_energy_evolution.png"), prod_start_ps=prod_start_ps),
-        plot_msd_diffusion(msd_res, os.path.join(fig_dir, "02_msd_diffusion.png")),
+        plot_msd_diffusion(msd_res, os.path.join(fig_dir, "02_msd_diffusion.png"), chelator_res=chel_res),
         plot_residence_and_solvation(res_data, os.path.join(fig_dir, "04_residence_solvation.png")),
         plot_coordination_transfer(coord_res, os.path.join(fig_dir, "05_coordination_transfer.png")),
+        plot_chelator_mn_locking(chel_res, msd_res, os.path.join(fig_dir, "06_chelator_mn_locking.png")),
     ]:
         if p_out:
             figures.append(p_out)
@@ -497,8 +669,8 @@ def main(argv=None) -> int:
         )
     )
 
-    # 7. Export CSVs, JSON summary, and Markdown report
-    _write_csv_tables(args.outdir, energy_res, msd_res, rdf_res, res_data, coord_res)
+    # 7. Export CSVs, JSON summary, Markdown report, and res.out
+    _write_csv_tables(args.outdir, energy_res, msd_res, rdf_res, res_data, coord_res, chel_res)
     summary_payload = _json_safe({
         "trajectory": traj_info,
         "energy": energy_res.get("summary") if energy_res.get("available") else energy_res,
@@ -507,16 +679,26 @@ def main(argv=None) -> int:
         "rdf": rdf_res,
         "residence": res_data,
         "coordination": coord_res,
+        "chelator": chel_res,
     })
     json_path = os.path.join(args.outdir, "summary.json")
     with open(json_path, "w", encoding="utf-8") as fh:
         json.dump(summary_payload, fh, ensure_ascii=False, indent=2)
 
     report_path = _write_markdown_report(
-        args.outdir, traj_info, energy_res, msd_res, rdf_res, res_data, coord_res, stationarity_res, figures
+        args.outdir, traj_info, energy_res, msd_res, rdf_res, res_data, coord_res, chel_res, stationarity_res, figures
     )
     diag_path = _write_diagnostic_feedback(args.outdir, args.traj, traj_info, msd_res, res_data, figures)
-    print(f"[md_ana] Done! Report: {report_path} | Diagnostic: {diag_path}")
+
+    res_out_text = _build_res_out_summary(
+        traj_info, energy_res, stationarity_res, msd_res, rdf_res, res_data, coord_res, chel_res, args.outdir
+    )
+    res_out_path = os.path.join(args.outdir, "res.out")
+    with open(res_out_path, "w", encoding="utf-8") as fh:
+        fh.write(res_out_text)
+
+    print("\n" + res_out_text)
+    print(f"[md_ana] Done! Report: {report_path} | Summary: {res_out_path} | Diagnostic: {diag_path}")
     return 0
 
 

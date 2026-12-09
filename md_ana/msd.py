@@ -1,13 +1,14 @@
 """MSD, local diffusive exponent beta(t), automatic linear-region detection,
 diffusion coefficient, sliding-window D(t), non-Gaussian parameter, and van Hove analysis.
 
-Key statistical safeguards for polymer/solid-electrolyte MD:
-  - Truncates statistically reliable lag window to `max_lag_frac` (default 0.50 of trajectory)
-    so noisy tail lags (lag -> T with few independent origins) never corrupt fits or plots.
-  - Computes local log-log slope beta(dt) = d(ln MSD)/d(ln dt) to diagnose linearity directly.
-  - Automatically identifies the best linear/Fickian region (or best positive-slope apparent
-    diffusive window when ions are subdiffusive/caged) so a quantitative D is always obtained
-    and clearly labeled by transport regime.
+Literature-aligned methodology (Maginn et al. 2018 LiveCoMS; GROMACS gmx msd):
+  - Uses ALL trajectory frames (0..T) as multiple time origins via exact FFT autocorrelation
+    (so late-time NVT frames are fully utilized at every lag time Δt).
+  - Retains and exports the FULL lag-time MSD curve (0..T) so no data is hidden.
+  - Computes local log-log slope beta(Δt) = d(ln MSD)/d(ln Δt) to diagnose linearity directly.
+  - Searches for the best linear/Fickian region across [0.05*T, fit_max_lag_frac*T] (default
+    0.75*T) using origin-count weighting w(Δt) = N - lag so noisy extreme-tail lags (Δt -> T)
+    do not corrupt the slope, while always reporting quantitative D and D_upper_bound.
 """
 from __future__ import annotations
 
@@ -71,14 +72,22 @@ def msd_fft_per_atom(pos: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return msd_atom, msd_xyz
 
 
-def compute_local_beta(lags_ps: np.ndarray, msd_total: np.ndarray, n_points: int = 45) -> Dict[str, np.ndarray]:
+def compute_local_beta(
+    lags_ps: np.ndarray,
+    msd_total: np.ndarray,
+    max_lag_idx: Optional[int] = None,
+    n_points: int = 50,
+) -> Dict[str, np.ndarray]:
     """Compute local log-log diffusive exponent beta(dt) = d(ln MSD)/d(ln dt) via rolling log-space fit."""
-    valid = (lags_ps > 0) & (msd_total > 0)
+    lim = min(len(lags_ps), max_lag_idx) if max_lag_idx is not None else len(lags_ps)
+    l_sub = lags_ps[:lim]
+    m_sub = msd_total[:lim]
+    valid = (l_sub > 0) & (m_sub > 0)
     if np.sum(valid) < 5:
         return {"lags_ps": np.array([]), "beta": np.array([])}
 
-    lx = np.log(lags_ps[valid])
-    ly = np.log(msd_total[valid])
+    lx = np.log(l_sub[valid])
+    ly = np.log(m_sub[valid])
     x_grid = np.linspace(lx[0], lx[-1], min(n_points, len(lx)))
     half_w = max(0.22, 0.14 * (lx[-1] - lx[0]))
 
@@ -86,7 +95,6 @@ def compute_local_beta(lags_ps: np.ndarray, msd_total: np.ndarray, n_points: int
     for xc in x_grid:
         m = np.abs(lx - xc) <= half_w
         if np.sum(m) < 3:
-            # Nearest 3 points fallback
             order = np.argsort(np.abs(lx - xc))[:3]
             m = np.zeros_like(lx, dtype=bool)
             m[order] = True
@@ -98,35 +106,48 @@ def compute_local_beta(lags_ps: np.ndarray, msd_total: np.ndarray, n_points: int
     return {"lags_ps": np.array(out_t, dtype=np.float64), "beta": np.array(out_b, dtype=np.float64)}
 
 
-def _eval_window(lags_ps: np.ndarray, msd_total: np.ndarray, i0: int, i1: int) -> Tuple[float, float, float, float]:
-    """Return (slope, intercept, r2, beta) for lags_ps[i0:i1]."""
+def _eval_window_weighted(
+    lags_ps: np.ndarray,
+    msd_total: np.ndarray,
+    i0: int,
+    i1: int,
+    n_total: int,
+) -> Tuple[float, float, float, float]:
+    """Origin-count weighted linear fit on lags_ps[i0:i1] (w = sqrt(N - lag))."""
     x = lags_ps[i0:i1]
     y = msd_total[i0:i1]
-    slope, intercept = np.polyfit(x, y, 1)
+    idx = np.arange(i0, i1, dtype=np.float64)
+    w = np.sqrt(np.maximum(1.0, float(n_total) - idx))
+    slope, intercept = np.polyfit(x, y, 1, w=w)
     y_pred = slope * x + intercept
-    ss_res = float(np.sum((y - y_pred) ** 2))
-    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    w2 = w * w
+    y_bar = float(np.sum(w2 * y) / np.sum(w2))
+    ss_res = float(np.sum(w2 * (y - y_pred) ** 2))
+    ss_tot = float(np.sum(w2 * (y - y_bar) ** 2))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-18 else 0.0
     pos = (x > 0) & (y > 0)
-    beta = float(np.polyfit(np.log(x[pos]), np.log(y[pos]), 1)[0]) if np.sum(pos) >= 2 else float("nan")
+    beta = float(np.polyfit(np.log(x[pos]), np.log(y[pos]), 1, w=w[pos])[0]) if np.sum(pos) >= 2 else float("nan")
     return float(slope), float(intercept), float(r2), beta
 
 
-def _find_best_linear_window(lags_ps: np.ndarray, msd_total: np.ndarray) -> Tuple[int, int]:
-    """Automatically search the reliable lag range for the best linear/Fickian fitting window.
+def _find_best_linear_window(
+    lags_ps: np.ndarray,
+    msd_total: np.ndarray,
+    n_total: int,
+    fit_max_lag_frac: float = 0.75,
+) -> Tuple[int, int]:
+    """Search within [0.05*T, fit_max_lag_frac*T] for the best linear/Fickian fitting window.
 
-    Tier 1: True Fickian window (slope > 0, 0.85 <= beta <= 1.15, R^2 >= 0.90), preferring
-            wider windows with beta closest to 1.0 and high R^2.
-    Tier 2: Best quasi-linear positive-slope window (slope > 0, R^2 >= 0.50), preferring
-            higher beta (closer to 1.0) and reasonable width.
-    Tier 3: Fallback to [10%, 100%] of reliable lag range (or earliest positive segment).
+    Tier 1: True Fickian window (slope > 0, 0.85 <= beta <= 1.15, R^2 >= 0.90).
+    Tier 2: Best quasi-linear positive-slope window (slope > 0, R^2 >= 0.40, beta > 0.05).
+    Tier 3: Fallback to [10%, 50%] of trajectory (or reliable positive segment).
     """
-    n = len(lags_ps)
-    if n < 8:
-        return 1, n
+    n_search = max(4, min(len(lags_ps), int(np.floor(n_total * fit_max_lag_frac)) + 1))
+    if n_search < 8:
+        return 1, n_search
 
-    min_span = max(5, int(round(0.22 * n)))
-    grid = np.unique(np.linspace(1, n, min(28, n)).astype(int))
+    min_span = max(5, int(round(0.20 * n_search)))
+    grid = np.unique(np.linspace(1, n_search, min(32, n_search)).astype(int))
 
     best_t1 = None
     best_t1_score = -1e18
@@ -135,24 +156,22 @@ def _find_best_linear_window(lags_ps: np.ndarray, msd_total: np.ndarray) -> Tupl
 
     for a_idx in range(len(grid)):
         i0 = int(grid[a_idx])
-        if i0 >= n - min_span:
+        if i0 >= n_search - min_span:
             break
         for b_idx in range(a_idx + 1, len(grid)):
             i1 = int(grid[b_idx])
             span = i1 - i0
             if span < min_span:
                 continue
-            slope, _, r2, beta = _eval_window(lags_ps, msd_total, i0, i1)
+            slope, _, r2, beta = _eval_window_weighted(lags_ps, msd_total, i0, i1, n_total)
             if slope <= 0 or not np.isfinite(beta):
                 continue
-            width_frac = span / float(n)
-            # Tier 1: true Fickian linear region
+            width_frac = span / float(n_search)
             if 0.85 <= beta <= 1.15 and r2 >= 0.90:
                 score = 2.0 * r2 - 2.5 * abs(beta - 1.0) + 0.8 * width_frac
                 if score > best_t1_score:
                     best_t1_score = score
                     best_t1 = (i0, i1)
-            # Tier 2: best positive-slope quasi-linear region
             if r2 >= 0.40 and beta > 0.05:
                 score2 = 1.5 * min(beta, 1.0) - 0.5 * max(0.0, beta - 1.15) + 1.0 * r2 + 0.5 * width_frac
                 if score2 > best_t2_score:
@@ -163,8 +182,9 @@ def _find_best_linear_window(lags_ps: np.ndarray, msd_total: np.ndarray) -> Tupl
         return best_t1
     if best_t2 is not None:
         return best_t2
-    i0_fb = max(1, int(round(0.10 * n)))
-    return i0_fb, n
+    i0_fb = max(1, int(round(0.10 * n_total)))
+    i1_fb = min(len(lags_ps), max(i0_fb + 2, int(round(0.50 * n_total))))
+    return i0_fb, i1_fb
 
 
 def fit_diffusion(
@@ -174,6 +194,7 @@ def fit_diffusion(
     fit_frac: Optional[Tuple[float, float]] = None,
     total_frames: Optional[int] = None,
     auto_linear_region: bool = True,
+    fit_max_lag_frac: float = 0.75,
 ) -> Dict[str, object]:
     """Fit 3D Einstein relation MSD(t) = 6 D t + c on the auto-detected or user-specified linear region."""
     n_avail = len(lags_ps)
@@ -198,10 +219,10 @@ def fit_diffusion(
         }
 
     if auto_linear_region and fit_frac is None:
-        i0, i1 = _find_best_linear_window(lags_ps, msd_total)
+        i0, i1 = _find_best_linear_window(lags_ps, msd_total, n_total=n_ref, fit_max_lag_frac=fit_max_lag_frac)
         fit_mode = "auto_linear"
     else:
-        ff = fit_frac if fit_frac is not None else (0.1, 0.5)
+        ff = fit_frac if fit_frac is not None else (0.1, 0.75)
         i0 = max(1, int(np.floor(n_ref * ff[0])))
         i1 = min(n_avail, max(i0 + 2, int(np.ceil(n_ref * ff[1]))))
         if i1 - i0 < 2:
@@ -209,20 +230,21 @@ def fit_diffusion(
         fit_mode = "manual_window"
 
     x = lags_ps[i0:i1]
-    slope, intercept, r2, beta = _eval_window(lags_ps, msd_total, i0, i1)
+    slope, intercept, r2, beta = _eval_window_weighted(lags_ps, msd_total, i0, i1, n_total=n_ref)
 
     D_raw_A2_ps = float(slope / 6.0)
     D_A2_ps = max(0.0, D_raw_A2_ps)
     D_cm2_s = D_A2_ps * 1e-4
 
-    # Upper-bound diffusivity from total displacement at max reliable lag: MSD(t_max) / (6 t_max)
-    msd_end = float(msd_total[-1])
-    t_end = float(lags_ps[-1])
-    rmsd_end = float(np.sqrt(max(0.0, msd_end)))
-    D_upper_cm2_s = float((msd_end / (6.0 * max(t_end, 1e-12))) * 1e-4)
+    # Reference displacement at high-statistics midpoint (0.5*T)
+    half_idx = min(n_avail - 1, max(1, n_ref // 2))
+    msd_ref = float(msd_total[half_idx])
+    t_ref = float(lags_ps[half_idx])
+    rmsd_ref = float(np.sqrt(max(0.0, msd_ref)))
+    D_upper_cm2_s = float((msd_ref / (6.0 * max(t_ref, 1e-12))) * 1e-4)
 
     # Classify transport regime
-    if np.isfinite(beta) and 0.85 <= beta <= 1.25 and r2 >= 0.90 and D_raw_A2_ps > 0 and msd_end >= 1.0:
+    if np.isfinite(beta) and 0.85 <= beta <= 1.25 and r2 >= 0.90 and D_raw_A2_ps > 0 and msd_ref >= 1.0:
         regime = "diffusive"
         is_diffusive = True
     elif D_raw_A2_ps > 0 and np.isfinite(beta) and beta >= 0.40:
@@ -232,12 +254,14 @@ def fit_diffusion(
         regime = "caged"
         is_diffusive = False
 
-    # Standard error across individual ions
+    # Standard error across individual ions/molecules
     d_err_cm2_s = float("nan")
     if msd_atom is not None and msd_atom.shape[1] > 1:
+        idx_arr = np.arange(i0, i1, dtype=np.float64)
+        w = np.sqrt(np.maximum(1.0, float(n_ref) - idx_arr))
         ion_ds = []
         for k in range(msd_atom.shape[1]):
-            sk, _ = np.polyfit(x, msd_atom[i0:i1, k], 1)
+            sk, _ = np.polyfit(x, msd_atom[i0:i1, k], 1, w=w)
             ion_ds.append(max(0.0, sk / 6.0) * 1e-4)
         d_err_cm2_s = float(np.std(ion_ds, ddof=1) / np.sqrt(len(ion_ds)))
 
@@ -252,8 +276,8 @@ def fit_diffusion(
         "beta_loglog": beta,
         "regime": regime,
         "is_diffusive": is_diffusive,
-        "msd_max_reliable_A2": msd_end,
-        "rmsd_max_reliable_A": rmsd_end,
+        "msd_max_reliable_A2": msd_ref,
+        "rmsd_max_reliable_A": rmsd_ref,
         "fit_t_start_ps": float(x[0]),
         "fit_t_end_ps": float(x[-1]),
         "fit_mode": fit_mode,
@@ -336,10 +360,9 @@ def compute_sliding_diffusivity(
         e = (w + 1) * win_len if w < n_windows - 1 else n_frames
         sub_pos = pos_sel[s:e]
         msd_a, _ = msd_fft_per_atom(sub_pos)
-        max_l = max(3, len(sub_pos) // 2)
-        msd_tot = np.mean(msd_a[:max_l], axis=1)
-        lags = np.arange(max_l, dtype=np.float64) * dt_ps
-        fit = fit_diffusion(lags, msd_tot, msd_atom=msd_a[:max_l], fit_frac=fit_frac, total_frames=len(sub_pos), auto_linear_region=(fit_frac is None))
+        msd_tot = np.mean(msd_a, axis=1)
+        lags = np.arange(len(sub_pos), dtype=np.float64) * dt_ps
+        fit = fit_diffusion(lags, msd_tot, msd_atom=msd_a, fit_frac=fit_frac, total_frames=len(sub_pos), auto_linear_region=(fit_frac is None))
         t_mids.append(0.5 * (times_ps[s] + times_ps[e - 1]))
         d_vals.append(fit["D_cm2_per_s"])
         betas.append(fit["beta_loglog"])
@@ -358,13 +381,14 @@ def analyze_msd_diffusion(
     species_list: Sequence[str] = ("Mn", "Li", "Na"),
     remove_com: bool = True,
     fit_frac: Optional[Tuple[float, float]] = None,
-    max_lag_frac: float = 0.5,
+    max_lag_frac: float = 1.0,
+    fit_max_lag_frac: float = 0.75,
     temperature_K: float = 298.0,
     n_windows: int = 5,
     unwrapped: Optional[np.ndarray] = None,
     auto_linear_region: bool = True,
 ) -> Dict[str, object]:
-    """Run full MSD, local beta(t), auto linear-region diffusivity, sliding D(t), NGP, and Nernst-Einstein."""
+    """Run full MSD (0..T), local beta(t), auto linear-region diffusivity, sliding D(t), NGP, and Nernst-Einstein."""
     if traj.n_frames < 4:
         return {
             "available": False,
@@ -375,6 +399,7 @@ def analyze_msd_diffusion(
     dt_ps = traj.dt_ps
     max_lag_idx = max(3, min(traj.n_frames, int(np.floor(traj.n_frames * max_lag_frac)) + 1))
     lags_ps = np.arange(max_lag_idx, dtype=np.float64) * dt_ps
+    reliable_lag_ps = float((traj.n_frames // 2) * dt_ps)
     mean_vol_m3 = float(np.mean(traj.volumes())) * 1e-30
 
     results: Dict[str, object] = {
@@ -383,7 +408,9 @@ def analyze_msd_diffusion(
         "n_frames": traj.n_frames,
         "max_lag_frames": max_lag_idx,
         "max_lag_ps": float(lags_ps[-1]),
+        "reliable_lag_ps": reliable_lag_ps,
         "max_lag_frac": max_lag_frac,
+        "fit_max_lag_frac": fit_max_lag_frac,
         "remove_com": remove_com,
         "temperature_K": temperature_K,
         "lags_ps": lags_ps,
@@ -409,8 +436,10 @@ def analyze_msd_diffusion(
             fit_frac=fit_frac,
             total_frames=traj.n_frames,
             auto_linear_region=auto_linear_region and (fit_frac is None),
+            fit_max_lag_frac=fit_max_lag_frac,
         )
-        local_beta = compute_local_beta(lags_ps, msd_tot)
+        beta_lim = max(5, min(max_lag_idx, int(np.floor(traj.n_frames * min(0.85, max_lag_frac)))))
+        local_beta = compute_local_beta(lags_ps, msd_tot, max_lag_idx=beta_lim)
         disp0 = np.linalg.norm(pos_sel - pos_sel[0:1], axis=-1)
 
         z = DEFAULT_CHARGES.get(sp, 1)
@@ -420,7 +449,7 @@ def analyze_msd_diffusion(
         sigma_total_mS_cm += sigma_mS_cm
 
         sliding = compute_sliding_diffusivity(pos_sel, traj.times_ps, n_windows=n_windows, fit_frac=fit_frac)
-        ngp = compute_ngp_and_vanhove(pos_sel, dt_ps, max_lag_frames=max_lag_idx)
+        ngp = compute_ngp_and_vanhove(pos_sel, dt_ps, max_lag_frames=max(4, traj.n_frames // 2))
 
         results["species"][sp] = {
             "count": int(len(idx)),
