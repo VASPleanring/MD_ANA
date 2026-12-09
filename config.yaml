@@ -1,0 +1,111 @@
+# ============================================================================
+# MD_ANA 全局统一配置文件 (config.yaml)
+# 用法:
+#   1) 复制本文件到你的任务目录: cp /path/to/MD_ANA-main/config.yaml ./my_case.yaml
+#   2) 按需修改 input_xyz、stages 开关及模拟时长
+#   3) 一键启动: bash /path/to/MD_ANA-main/run_equil21_fast.sh my_case.yaml
+#      或直接:   python /path/to/MD_ANA-main/run_pipeline.py -c my_case.yaml
+# ============================================================================
+
+# 1. 路径设置 (相对路径均自动基于 work_dir 解析；写绝对路径则直接使用)
+paths:
+  work_dir: "."                        # 任务工作目录 ("." 表示当前目录 $PWD)
+  input_xyz: "packed_dense_22A.xyz"    # 阶段 1 (21步平衡) 输入结构文件
+  equil_outdir: "21step_out"           # 阶段 1 输出目录 (final_equilibrated.traj + bonds.json)
+  prod_outdir: "prod_nvt_500ps"        # 阶段 2 零场成品 MD 输出目录
+  efield_outdir: "efield_1V_500ps"     # 阶段 4 外加电场 NEMD 输出目录
+  console_log: ""                      # 留空默认写入 <equil_outdir>/console.log
+
+# 2. 流程阶段开关 (true=执行, false=跳过)
+stages:
+  equil: true                          # 阶段 1: 21 步压缩/平衡 (equil21_fast.py)
+  prod: true                           # 阶段 2: 零场平衡态成品 MD (run_prod_md.py)
+  analyze_prod: true                   # 阶段 3: 零场成品自动后处理 (analyze_md.py)
+  efield: false                        # 阶段 4: 外加电场 NEMD (run_efield_md.py)
+  analyze_efield: true                 # 阶段 5: 电场轨迹自动后处理 (仅 efield=true 或单独指定时执行)
+
+# 3. 硬件、模型与加速设置 (全局共享)
+runtime:
+  python_bin: "/home03/alywin2/software/conda/cjh01/bin/python"
+  gpu: "0"                             # CUDA_VISIBLE_DEVICES
+  threads: 4                           # CPU 线程数
+  background: true                     # true=后台运行并写 run.pid; false=前台直接输出
+  model: "/home03/alywin/model/mace-mh-0.model"
+  head: "omat_pbe"                     # MACE 线性头 (none 表示无头)
+  dtype: "float32"                     # float32 | float64
+  engine: "fast"                       # fast | standard | emt
+  skin: 0.5                            # Verlet skin (Å)
+  fast_preset: true                    # 21步平衡开启 --fast-preset (TF32 + HMR + stress-interval=4)
+  d3:
+    mode: "auto"                       # auto | on | off (auto 对 PBE 头自动叠加 GPUD3)
+    cutoff: 15.0                       # GPUD3 截断半径 (Å)
+    smooth: 2.0                        # GPUD3 平滑宽度 (Å)
+    skin: 1.0                          # GPUD3 skin (Å)
+
+# 4. 阶段 1: 21 步压缩/解压缩平衡参数 (equil21_fast.py)
+equil:
+  scale: 1.0                           # 全局时长缩放 (快速测试流程可设 0.01)
+  last_npt_ps: 800                     # 第 21 步 298K/1atm NPT 时长 (ps)
+  prod_ps: 0                           # 若启用阶段 2 (run_prod_md.py), 此项保持 0 避免重复采样
+  prod_temps: [298]
+  prod_npt_ps: 0
+
+# 5. 阶段 2: 零场平衡态成品 MD 参数 (run_prod_md.py)
+prod:
+  ensemble: "NVT"                      # NVT | NPT (计算 MSD 推荐 NVT)
+  temp: 298.0                          # 目标温度 (K)
+  pressure: 1.01325                    # 目标压力 (bar, 仅 NPT 生效)
+  duration_ps: 500.0                   # 模拟总时长 (ps)
+  dt: 1.0                              # 积分步长 (fs)
+  dump_ps: 0.5                         # 轨迹写出间隔 (ps)
+  log_interval: 200                    # 热力学日志间隔 (步)
+  friction: 0.01                       # Langevin 摩擦系数 (1/fs)
+  d3: null                             # null=跟随 runtime.d3.mode; 或填 auto/on/off
+  no_bonds: false                      # true=关闭 bonds.json 键守卫
+  reinit_vel: false                    # true=重新按 Maxwell-Boltzmann 初始化速度
+  seed: 1234
+
+# 6. 阶段 4: 外加电场 NEMD 参数 (run_efield_md.py)
+efield:
+  input_from: "equil"                  # "equil"=从21步平衡末帧出发 | "prod"=从成品末帧出发 | 或填具体结构文件路径
+  voltage_V: 1.0                       # 盒子轴向电势差 (V), 自动换算 E = V / L_axis
+  efield_V_per_A: null                 # 直接指定场强 (V/Å); 若非 null 则覆盖 voltage_V
+  axis: "-z"                           # 电场方向: -z(自上而下) | +z | -x | +x | -y | +y
+  ramp_ps: 20.0                        # 电场线性爬坡加载时长 (ps; 0 表示阶跃加载)
+  charge_mode: "neutral"               # neutral(方案A:阳离子+阴离子自动电中性) | cations_balanced(方案B)
+  charges: "Li:1,Na:1,Mn:2"            # 阳离子形式电荷
+  charge_scale: 1.0                    # 有效电荷缩放因子 (默认 1.0; 可设 0.8 近似电子极化屏蔽)
+  ensemble: "NVT"                      # NVT | NPT
+  temp: 298.0                          # 目标温度 (K)
+  pressure: 1.01325
+  duration_ps: 500.0                   # 电场模拟总时长 (ps)
+  dt: 1.0                              # 积分步长 (fs)
+  dump_ps: 0.5                         # 轨迹写出间隔 (ps)
+  log_interval: 200
+  friction: 0.002                      # 电场 MD 推荐较小阻尼 (0.001~0.005 /fs)
+  d3: null                             # null=跟随 runtime.d3.mode
+  no_bonds: false
+  reinit_vel: false
+  seed: 1234
+
+# 7. 阶段 3 & 5: 后处理分析与绘图参数 (analyze_md.py)
+analyze:
+  species: "Mn,Li,Na"                  # MSD 与电场漂移统计的目标物种
+  coord_centers: "Mn,Li"               # 化学基团配位与转移追踪的中心离子
+  chelator_element: "N"                # 识别含 N 螯合剂分子的特征元素
+  chelator_cutoff: 2.80                # 螯合剂供体-Mn 截断半径 (Å)
+  residence_pairs: "Mn-O,Mn-F,Mn-N,Li-O,Li-F,Li-N"
+  rdf_pairs: null                      # null=使用默认 RDF 原子对
+  cutoffs: null                        # null=自动取 RDF 第一谷; 如 "Mn-O:2.75,Li-O:2.65"
+  r_max: 10.0                          # RDF 最大截断半径 (Å)
+  dr: 0.05                             # RDF 径向步长 (Å)
+  equil_skip_frac: 0.0                 # 跳过轨迹前段比例 (0.0=保留全 NVT 轨迹)
+  fit_min_lag_frac: 0.10               # MSD 拟合前端截断比例 (排除弹道/笼内快松弛)
+  fit_max_lag_frac: 0.50               # MSD 拟合后端截断比例 (排除尾部低统计噪声)
+  plot_max_lag_frac: 0.50              # MSD 绘图展示最大滞后比例 (0.50 或 1.0)
+  max_lag_frac: 0.50                   # 停留时间自相关函数 C(t) 最大滞后比例
+  efield_skip_frac: 0.10               # 电场漂移速度拟合跳过前段瞬态比例
+  grace_frames: 1                      # 连续停留时间容忍短暂断开的帧数
+  time_blocks: 4                       # RDF 分时段演化窗口数
+  msd_windows: 5                       # 滑动窗口有效扩散系数窗口数
+  remove_com: true                     # true=扣除体系质心漂移

@@ -1,4 +1,34 @@
-# MD_ANA — 聚合物/电解质分子动力学后处理与时间演化分析工具
+# MD_ANA — 聚合物/电解质分子动力学模拟与后处理分析工具
+
+## ⚡ 最常用默认使用方式（3 步上手）
+
+所有模拟（21 步平衡、零场成品 MD、外加电场 MD）与后处理分析参数均统一放在 **`config.yaml`** 中管理：
+
+```bash
+# 1. 进入你的体系目录，复制全局配置文件
+cp /home03/alywin/CMC_XYZ_build/MD_ANA-main/config.yaml ./my_case.yaml
+
+# 2. 按需修改 my_case.yaml（通常只需改 input_xyz、gpu 和 stages 开关）
+#    - 默认: equil=true, prod=true, analyze_prod=true, efield=false
+#    - 若要加跑外加电场 MD，将 stages.efield 改为 true（默认 1.0 V, -z 方向, 方案 A 自动电中性）
+
+# 3. 一键启动全流程（自动后台运行并写日志）
+bash /home03/alywin/CMC_XYZ_build/MD_ANA-main/run_equil21_fast.sh my_case.yaml
+```
+
+常用单步快捷调用（无需改动 YAML 开关）：
+```bash
+# 仅预览将执行的全部命令（不实际运行）
+bash /home03/alywin/CMC_XYZ_build/MD_ANA-main/run_equil21_fast.sh my_case.yaml --dry-run
+
+# 已有 21 步平衡末帧，仅跑外加电场 MD + 漂移/迁移率自动分析
+bash /home03/alywin/CMC_XYZ_build/MD_ANA-main/run_equil21_fast.sh my_case.yaml --only efield,analyze_efield
+
+# 已有轨迹，仅跑后处理分析（自动输出 figures/、tables/、analysis_report.md 与 res.out）
+/home03/alywin2/software/conda/cjh01/bin/python /home03/alywin/CMC_XYZ_build/MD_ANA-main/analyze_md.py \
+  --traj prod_nvt_500ps/prod_traj.extxyz --outdir prod_nvt_500ps/analysis
+```
+
 
 > **详细图表生成逻辑、MSD 线性区判别规范、跨体系对比方法与数据合理性自检清单**，请参阅 [`ANALYSIS_GUIDE.md`](ANALYSIS_GUIDE.md)。
 
