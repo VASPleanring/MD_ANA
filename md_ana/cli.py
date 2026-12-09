@@ -10,10 +10,12 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from .coordination import analyze_coordination_evolution, check_nvt_stationarity
 from .energy import analyze_energy_evolution
-from .io import load_equil21_logs, load_trajectory, unwrap_positions
+from .io import Trajectory, load_equil21_logs, load_trajectory, unwrap_positions
 from .msd import analyze_msd_diffusion
 from .plotting import (
+    plot_coordination_transfer,
     plot_energy_evolution,
     plot_msd_diffusion,
     plot_rdf_and_evolution,
@@ -47,6 +49,22 @@ def _parse_cutoffs(spec: Optional[str]) -> Dict[Tuple[str, str], float]:
     return out
 
 
+def _slice_trajectory(traj: Trajectory, start_idx: int) -> Trajectory:
+    """Return a sub-trajectory starting from `start_idx` (for skipping initial NVT relaxation)."""
+    if start_idx <= 0 or start_idx >= traj.n_frames - 1:
+        return traj
+    return Trajectory(
+        positions=traj.positions[start_idx:],
+        cells=traj.cells[start_idx:],
+        species=traj.species,
+        times_ps=traj.times_ps[start_idx:],
+        energies_eV=traj.energies_eV[start_idx:] if traj.energies_eV is not None else None,
+        temperatures_K=traj.temperatures_K[start_idx:] if traj.temperatures_K is not None else None,
+        pbc=traj.pbc,
+        metadata=dict(traj.metadata),
+    )
+
+
 def _json_safe(obj):
     if isinstance(obj, dict):
         return {str(k): _json_safe(v) for k, v in obj.items() if not isinstance(v, (np.ndarray, pd.DataFrame))}
@@ -75,7 +93,14 @@ def _format_tau_md(fit: Dict[str, object]) -> str:
     return "N/A"
 
 
-def _write_csv_tables(outdir: str, energy_res: Dict, msd_res: Dict, rdf_res: Dict, res_data: Dict) -> List[str]:
+def _write_csv_tables(
+    outdir: str,
+    energy_res: Dict,
+    msd_res: Dict,
+    rdf_res: Dict,
+    res_data: Dict,
+    coord_res: Dict,
+) -> List[str]:
     csv_dir = os.path.join(outdir, "tables")
     os.makedirs(csv_dir, exist_ok=True)
     written = []
@@ -124,6 +149,19 @@ def _write_csv_tables(outdir: str, energy_res: Dict, msd_res: Dict, rdf_res: Dic
             df_acf.to_csv(p2, index=False)
             written.append(p2)
 
+    if coord_res.get("available") and coord_res.get("centers"):
+        first_c = next(iter(coord_res["centers"].values()))
+        df_grp = pd.DataFrame({"t_ps": first_c["times_ps"]})
+        for cname, cdata in coord_res["centers"].items():
+            df_grp[f"Jaccard_{cname}"] = cdata["jaccard_t"]
+            df_grp[f"Retained_{cname}"] = cdata["retained_frac_t"]
+            for grp, arr in cdata["group_cn_t"].items():
+                safe_grp = grp.replace(" ", "_").replace("(", "_").replace(")", "")
+                df_grp[f"CN_{cname}_{safe_grp}"] = arr
+        p3 = os.path.join(csv_dir, "coordination_groups.csv")
+        df_grp.to_csv(p3, index=False)
+        written.append(p3)
+
     return written
 
 
@@ -134,6 +172,8 @@ def _write_markdown_report(
     msd_res: Dict,
     rdf_res: Dict,
     res_data: Dict,
+    coord_res: Dict,
+    stationarity_res: Dict,
     figures: List[str],
 ) -> str:
     lines: List[str] = [
@@ -141,13 +181,14 @@ def _write_markdown_report(
         "",
         "## 1. 轨迹与体系概览",
         f"- 轨迹来源: `{traj_info.get('source', 'N/A')}`",
-        f"- 帧数: **{traj_info.get('n_frames', 0)}** | 原子数: **{traj_info.get('n_atoms', 0)}** | 时间跨度: **{traj_info.get('t_start_ps', 0):.2f} – {traj_info.get('t_end_ps', 0):.2f} ps** (Δt ≈ {traj_info.get('dt_ps', 0):.3f} ps)",
+        f"- 总帧数: **{traj_info.get('n_frames_total', traj_info.get('n_frames', 0))}** | 用于统计帧数: **{traj_info.get('n_frames', 0)}** | 原子数: **{traj_info.get('n_atoms', 0)}**",
+        f"- 统计时间窗口: **{traj_info.get('t_start_ps', 0):.2f} – {traj_info.get('t_end_ps', 0):.2f} ps** (Δt ≈ {traj_info.get('dt_ps', 0):.3f} ps)",
         f"- 元素组成: `{traj_info.get('composition', {})}`",
         "",
     ]
 
-    # 2. Energy
-    lines.append("## 2. 能量与热力学演化")
+    # 2. Energy & NVT Stationarity
+    lines.append("## 2. 能量演化与 NVT 前后半段平稳性检验")
     if energy_res.get("available"):
         es = energy_res["summary"]
         lines.append(f"- 数据源: `{es['source']}` ({es['n_points']} 个采样点, 尾部 {int(es['tail_frac']*100)}% 统计)")
@@ -158,31 +199,41 @@ def _write_markdown_report(
             lines.append(f"| `{k}` | {v['mean']:.5g} | {v['std']:.4g} | {v['drift_per_ps']:.3e} |")
     else:
         lines.append(f"- 未提供能量时序数据（{energy_res.get('reason', '')}）。")
+
+    if stationarity_res.get("available") and stationarity_res.get("metrics"):
+        lines.append("\n### NVT 前半段 vs 后半段对比")
+        lines.append("| 指标 | 前半段均值 | 后半段均值 | 变化量 (后-前) |")
+        lines.append("|---|---:|---:|---:|")
+        for _, m in stationarity_res["metrics"].items():
+            lines.append(f"| {m['label']} | {m['first_half_mean']:.4g} | {m['second_half_mean']:.4g} | {m['delta']:+.4g} |")
+        for note in stationarity_res.get("notes", []):
+            lines.append(f"- {note}")
     lines.append("")
 
     # 3. MSD & Diffusion
-    lines.append("## 3. Mn / Li 均方位移 (MSD) 与扩散系数")
+    lines.append("## 3. Mn / Li 均方位移 (MSD)、线性区判别与扩散系数")
     if msd_res.get("available") and msd_res.get("species"):
         lines.append(f"- 可靠滞后时间窗口: **0 – {msd_res.get('max_lag_ps', 0):.1f} ps** (总轨迹的 {int(msd_res.get('max_lag_frac', 0.5)*100)}%，已截断尾部高噪声滞后)")
         lines.append("")
-        lines.append("| 物种 | 原子数 | 传输机制 | RMSD (Å) | D (cm²/s) | ±误差 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) | α₂ 峰值 |")
-        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append("| 物种 | 原子数 | 传输机制 | 拟合窗口 (ps) | RMSD (Å) | D (cm²/s) | D_上限 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) |")
+        lines.append("|---|---:|---|---|---:|---:|---:|---:|---:|---:|")
         any_non_diff = False
         for sp, d in msd_res["species"].items():
             f = d["fit"]
             regime = f.get("regime", "unknown")
             if not f.get("is_diffusive", False):
                 any_non_diff = True
-            a2max = d["ngp_vanhove"].get("alpha2_max", float("nan"))
             rmsd_val = f.get("rmsd_max_reliable_A", float("nan"))
-            d_str = f"{f['D_cm2_per_s']:.3e}" if f.get("is_diffusive", False) else f"≤ {f['D_cm2_per_s']:.2e} (表观)"
+            win_str = f"{f['fit_t_start_ps']:.1f}–{f['fit_t_end_ps']:.1f}" if np.isfinite(f.get("fit_t_start_ps", float("nan"))) else "N/A"
+            d_str = f"{f['D_cm2_per_s']:.3e}" if f.get("is_diffusive", False) else f"{f['D_cm2_per_s']:.2e} (表观)"
+            d_ub = f.get("D_upper_bound_cm2_per_s", float("nan"))
             lines.append(
-                f"| **{sp}** | {d['count']} | `{regime}` | {rmsd_val:.2f} | {d_str} | {f['D_err_cm2_per_s']:.2e} | "
-                f"{f['r2']:.4f} | {f['beta_loglog']:.2f} | {d['sigma_NE_mS_cm']:.4f} | {a2max:.2f} |"
+                f"| **{sp}** | {d['count']} | `{regime}` | {win_str} | {rmsd_val:.2f} | {d_str} | "
+                f"{d_ub:.2e} | {f['r2']:.4f} | {f['beta_loglog']:.2f} | {d['sigma_NE_mS_cm']:.4f} |"
             )
         lines.append(f"\n- 估算总 Nernst-Einstein 离子电导率 ({msd_res['temperature_K']:.1f} K): **{msd_res['sigma_NE_total_mS_cm']:.4f} mS/cm**")
         if any_non_diff:
-            lines.append("- **物理解读提示**: 当前温度/时长下部分或全部离子处于 `caged`（笼效应局域振动）或 `subdiffusive`（亚扩散）状态（β < 0.85 或 RMSD < 1 Å），尚未进入真正 Fickian 线性扩散区。表中 $D$ 仅作表观上限参考；如需定量室温扩散系数，建议提高采样温度（如 360–450 K）配合 Arrhenius 外推，或延长生产轨迹至纳秒级。")
+            lines.append("- **线性区判别说明**: 详见 `02_msd_diffusion.png` 子图 (c) 的局部斜率 β(Δt) 曲线。当 β < 0.85 或 RMSD < 1 Å 时，离子处于 `caged`（溶剂化笼局域振动）或 `subdiffusive`（亚扩散）状态，表中的 `D (表观)` 与 `D_上限 = MSD(t_max)/(6 t_max)` 仅反映当前时长内的表观迁移上限；要获得严格 Fickian 扩散系数需 β(Δt) 稳定落入 0.85–1.15 区间。")
     else:
         lines.append(f"- 跳过 MSD 分析（{msd_res.get('reason', '帧数不足')}）。")
     lines.append("")
@@ -201,7 +252,7 @@ def _write_markdown_report(
     # 5. Residence Time & Solvation
     lines.append("## 5. Mn / Li 停留时间与溶剂化壳层演化")
     if res_data.get("available") and res_data.get("pairs"):
-        lines.append(f"- 可靠自相关滞后窗口: **0 – {res_data.get('max_lag_ps', 0):.1f} ps** (当窗口末端存活率 $C > 0.85$ 时标记为强配位锁定态 `> T_max`，避免 KWW 失真外推)")
+        lines.append(f"- 可靠自相关滞后窗口: **0 – {res_data.get('max_lag_ps', 0):.1f} ps** (当窗口末端存活率 C > 0.85 时标记为强配位锁定态 `> T_max`，避免 KWW 失真外推)")
         lines.append("")
         lines.append("| 配位对 | 截断半径 (Å) | 平均 CN | 间歇 ⟨τ_I⟩ (ps) | 连续 ⟨τ_C⟩ (ps) | 平均驻留时长 (ps) | 配体交换速率 (/ps) |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
@@ -224,8 +275,47 @@ def _write_markdown_report(
                 )
     lines.append("")
 
+    # 6. Chemical Environment & Coordination Transfer
+    lines.append("## 6. Mn / Li 周围化学基团组成与配位转移演化")
+    if coord_res.get("available") and coord_res.get("centers"):
+        lines.append(f"- 自动识别的分子组成: `{coord_res['topology']['molecule_counts']}`")
+        lines.append("")
+        for cname, cd in coord_res["centers"].items():
+            lines.append(f"### {cname} 配位环境与转移统计 (N={cd['count']}, 状态: `{cd['transfer_status']}`)")
+            lines.append(
+                f"- 初始-末态壳层 Jaccard 相似度: **{cd['jaccard_init_final_mean']:.3f}** | "
+                f"发生净配体转移的离子比例: **{cd['n_ions_transferred']}/{cd['count']} ({cd['transfer_ion_fraction']*100:.1f}%)** | "
+                f"净失去配体数: {cd['n_total_ligands_lost']}, 净新增配体数: {cd['n_total_ligands_gained']}"
+            )
+            if cd["lost_by_group"] or cd["gained_by_group"]:
+                lines.append(f"- 转移基团明细: 脱离 `{cd['lost_by_group']}` → 新增 `{cd['gained_by_group']}`")
+            lines.append("")
+            lines.append("| 化学基团 | 全程平均 CN | 前半段 CN | 后半段 CN | 变化 (后-前) |")
+            lines.append("|---|---:|---:|---:|---:|")
+            for grp, gs in sorted(cd["group_summary"].items(), key=lambda kv: -kv[1]["mean"]):
+                lines.append(
+                    f"| `{grp}` | {gs['mean']:.2f} ± {gs['std']:.2f} | {gs['first_half_mean']:.2f} | "
+                    f"{gs['second_half_mean']:.2f} | {gs['delta_2nd_minus_1st']:+.2f} |"
+                )
+            # Show per-ion table when <= 10 ions (e.g., all 4 Mn ions)
+            if len(cd["per_ion"]) <= 10:
+                lines.append("")
+                lines.append(f"| {cname} 编号 | 初始 CN → 末态 CN | 保留/脱离/新增 | 相似度 J | 是否转移 | 末态配位组成 |")
+                lines.append("|---|---:|---:|---:|---|---|")
+                for rec in cd["per_ion"]:
+                    comp_str = ", ".join(f"{k}:{v}" for k, v in sorted(rec["final_groups"].items()))
+                    lines.append(
+                        f"| {cname} #{rec['ion_rank']} | {rec['cn_init']} → {rec['cn_final']} | "
+                        f"{rec['n_retained']}/{rec['n_lost']}/{rec['n_gained']} | {rec['jaccard_init_final']:.2f} | "
+                        f"{'是' if rec['transferred'] else '否'} | {comp_str} |"
+                    )
+            lines.append("")
+    else:
+        lines.append("- 未检测到可配位基团。")
+        lines.append("")
+
     if figures:
-        lines.append("## 6. 生成图表")
+        lines.append("## 7. 生成图表")
         for fig_path in figures:
             rel = os.path.basename(fig_path)
             lines.append(f"- `{rel}`")
@@ -241,7 +331,7 @@ def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_
         "=== MD_ANA Run Diagnostic Feedback ===",
         f"Input --traj: {traj_arg}",
         f"Resolved source: {traj_info.get('source')}",
-        f"Frames loaded: {traj_info.get('n_frames')} | Atoms: {traj_info.get('n_atoms')} | Time: {traj_info.get('t_start_ps'):.3f}..{traj_info.get('t_end_ps'):.3f} ps (dt={traj_info.get('dt_ps'):.3f} ps)",
+        f"Frames analyzed: {traj_info.get('n_frames')} / {traj_info.get('n_frames_total')} | Atoms: {traj_info.get('n_atoms')} | Time: {traj_info.get('t_start_ps'):.3f}..{traj_info.get('t_end_ps'):.3f} ps (dt={traj_info.get('dt_ps'):.3f} ps)",
         f"MSD available: {bool(msd_res.get('available'))} ({msd_res.get('reason', 'ok')})",
         f"Residence ACF available: {int(res_data.get('n_frames', 0)) >= 4}",
         f"Figures generated: {[os.path.basename(x) for x in figures]}",
@@ -285,13 +375,15 @@ def parse_args(argv=None):
     p.add_argument("--start", type=int, default=0, help="起始帧索引")
     p.add_argument("--stop", type=int, default=None, help="结束帧索引")
     p.add_argument("--stride", type=int, default=1, help="抽帧步长")
+    p.add_argument("--equil-skip-frac", type=float, default=0.0, help="跳过轨迹前段弛豫比例 (如 0.5 表示仅用后半段统计 MSD/RDF/配位)")
     p.add_argument("--species", default="Mn,Li,Na", help="MSD 扩散分析的目标物种 (逗号分隔)")
+    p.add_argument("--coord-centers", default="Mn,Li", help="化学配位环境与转移追踪的中心离子 (逗号分隔)")
     p.add_argument("--rdf-pairs", default=None, help="RDF 原子对, 如 'Mn-O,Mn-F,Li-O,Li-F'")
     p.add_argument("--residence-pairs", default="Mn-O,Mn-F,Mn-N,Li-O,Li-F,Li-N", help="停留时间分析配位对")
     p.add_argument("--cutoffs", default=None, help="手动指定截断半径 (Å), 如 'Mn-O:2.75,Li-O:2.65'")
     p.add_argument("--r-max", type=float, default=10.0, help="RDF 最大截断半径 (Å)")
     p.add_argument("--dr", type=float, default=0.05, help="RDF 径向步长 (Å)")
-    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=[0.1, 0.5], help="MSD 线性拟合区间比例 (相对于总轨迹时长)")
+    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=None, help="手动指定 MSD 拟合区间比例 (默认留空=自动搜索最佳线性区)")
     p.add_argument("--max-lag-frac", type=float, default=0.5, help="MSD 与停留时间自相关函数的最大可靠滞后比例 (默认 0.5)")
     p.add_argument("--temperature", type=float, default=298.0, help="温度 (K), 用于 Nernst-Einstein 电导率估算")
     p.add_argument("--grace-frames", type=int, default=1, help="连续停留时间容忍短暂断开的帧数 (消除热抖动)")
@@ -306,23 +398,34 @@ def main(argv=None) -> int:
     os.makedirs(args.outdir, exist_ok=True)
 
     print(f"[md_ana] Loading trajectory: {args.traj}")
-    traj = load_trajectory(
+    traj_full = load_trajectory(
         args.traj, dt_frame_ps=args.dt_frame_ps, start=args.start, stop=args.stop, stride=args.stride
     )
+
+    skip_idx = 0
+    if 0.0 < args.equil_skip_frac < 0.9 and traj_full.n_frames >= 8:
+        skip_idx = int(np.floor(traj_full.n_frames * args.equil_skip_frac))
+        traj = _slice_trajectory(traj_full, skip_idx)
+        print(f"[md_ana] Skipping initial {args.equil_skip_frac*100:.0f}% ({skip_idx} frames); analyzing t={traj.times_ps[0]:.2f}..{traj.times_ps[-1]:.2f} ps ({traj.n_frames} frames)")
+    else:
+        traj = traj_full
+
     vals, cnts = np.unique(traj.species, return_counts=True)
     comp = {str(v): int(c) for v, c in zip(vals, cnts)}
     traj_info = {
         "source": traj.metadata.get("source", args.traj),
+        "n_frames_total": traj_full.n_frames,
         "n_frames": traj.n_frames,
         "n_atoms": traj.n_atoms,
         "t_start_ps": float(traj.times_ps[0]),
         "t_end_ps": float(traj.times_ps[-1]),
         "dt_ps": traj.dt_ps,
+        "equil_skip_frac": args.equil_skip_frac,
         "composition": comp,
     }
     print(f"[md_ana] Loaded {traj.n_frames} frames, {traj.n_atoms} atoms, composition={comp}")
 
-    # 1. Energy & thermodynamics (auto-discover sibling prod_timeseries.csv / timeseries.csv)
+    # 1. Energy & thermodynamics (always analyzed on full trajectory so equilibration drift is visible)
     ts_df = None
     ts_src = _discover_timeseries(args.traj, args.timeseries)
     if ts_src:
@@ -330,20 +433,21 @@ def main(argv=None) -> int:
         ts_df = logs.get("timeseries")
         if ts_df is not None and not ts_df.empty:
             print(f"[md_ana] Loaded timeseries log: {ts_src} ({len(ts_df)} rows)")
-    energy_res = analyze_energy_evolution(ts_df=ts_df, traj=traj, n_atoms=traj.n_atoms)
+    energy_res = analyze_energy_evolution(ts_df=ts_df, traj=traj_full, n_atoms=traj_full.n_atoms)
 
-    # 2. MSD & Diffusion
+    # 2. MSD & Diffusion (auto linear-region detection unless --msd-fit-frac is explicitly set)
     species_list = [s.strip() for s in args.species.split(",") if s.strip()]
     unwrapped = unwrap_positions(traj, remove_com=not args.no_remove_com) if traj.n_frames >= 2 else None
     msd_res = analyze_msd_diffusion(
         traj,
         species_list=species_list,
         remove_com=not args.no_remove_com,
-        fit_frac=tuple(args.msd_fit_frac),
+        fit_frac=tuple(args.msd_fit_frac) if args.msd_fit_frac is not None else None,
         max_lag_frac=args.max_lag_frac,
         temperature_K=args.temperature,
         n_windows=args.msd_windows,
         unwrapped=unwrapped,
+        auto_linear_region=(args.msd_fit_frac is None),
     )
 
     # 3. RDF & time-sliced RDF
@@ -362,14 +466,26 @@ def main(argv=None) -> int:
         max_lag_frac=args.max_lag_frac,
     )
 
-    # 5. Figures
+    # 5. Chemical-environment evolution, ligand transfer, and 1st/2nd-half NVT stationarity
+    coord_centers = [s.strip() for s in args.coord_centers.split(",") if s.strip()]
+    coord_res = analyze_coordination_evolution(
+        traj_full,
+        centers=coord_centers,
+        cutoffs=manual_cutoffs,
+        rdf_results=rdf_res,
+    )
+    stationarity_res = check_nvt_stationarity(energy_res, coord_res, traj_full)
+
+    # 6. Figures
     fig_dir = os.path.join(args.outdir, "figures")
     os.makedirs(fig_dir, exist_ok=True)
     figures: List[str] = []
+    prod_start_ps = float(traj.times_ps[0]) if skip_idx > 0 else None
     for p_out in [
-        plot_energy_evolution(energy_res, os.path.join(fig_dir, "01_energy_evolution.png")),
+        plot_energy_evolution(energy_res, os.path.join(fig_dir, "01_energy_evolution.png"), prod_start_ps=prod_start_ps),
         plot_msd_diffusion(msd_res, os.path.join(fig_dir, "02_msd_diffusion.png")),
         plot_residence_and_solvation(res_data, os.path.join(fig_dir, "04_residence_solvation.png")),
+        plot_coordination_transfer(coord_res, os.path.join(fig_dir, "05_coordination_transfer.png")),
     ]:
         if p_out:
             figures.append(p_out)
@@ -381,20 +497,24 @@ def main(argv=None) -> int:
         )
     )
 
-    # 6. Export CSVs, JSON summary, and Markdown report
-    _write_csv_tables(args.outdir, energy_res, msd_res, rdf_res, res_data)
+    # 7. Export CSVs, JSON summary, and Markdown report
+    _write_csv_tables(args.outdir, energy_res, msd_res, rdf_res, res_data, coord_res)
     summary_payload = _json_safe({
         "trajectory": traj_info,
         "energy": energy_res.get("summary") if energy_res.get("available") else energy_res,
+        "stationarity": stationarity_res,
         "msd": msd_res,
         "rdf": rdf_res,
         "residence": res_data,
+        "coordination": coord_res,
     })
     json_path = os.path.join(args.outdir, "summary.json")
     with open(json_path, "w", encoding="utf-8") as fh:
         json.dump(summary_payload, fh, ensure_ascii=False, indent=2)
 
-    report_path = _write_markdown_report(args.outdir, traj_info, energy_res, msd_res, rdf_res, res_data, figures)
+    report_path = _write_markdown_report(
+        args.outdir, traj_info, energy_res, msd_res, rdf_res, res_data, coord_res, stationarity_res, figures
+    )
     diag_path = _write_diagnostic_feedback(args.outdir, args.traj, traj_info, msd_res, res_data, figures)
     print(f"[md_ana] Done! Report: {report_path} | Diagnostic: {diag_path}")
     return 0

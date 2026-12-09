@@ -40,6 +40,15 @@ PAIR_COLORS = {
     "Li-Li": "#2CA02C",
     "Mn-Li": "#E377C2",
 }
+GROUP_COLORS = {
+    "O(COO-)": "#D62728",
+    "O(carb C=O)": "#FF7F0E",
+    "O(C-OH)": "#2CA02C",
+    "O(C-O-C)": "#1F77B4",
+    "F(PF6-)": "#9467BD",
+    "N(CCC)": "#17BECF",
+    "O(H2O)": "#8C564B",
+}
 
 
 def _rolling_mean(y: np.ndarray, window: int) -> np.ndarray:
@@ -60,7 +69,11 @@ def _kww_curve(t: np.ndarray, tau: float, beta: float) -> np.ndarray:
     return np.exp(-np.power(np.maximum(t, 0.0) / max(tau, 1e-12), beta))
 
 
-def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Optional[str]:
+def plot_energy_evolution(
+    energy_res: Dict[str, object],
+    outpath: str,
+    prod_start_ps: Optional[float] = None,
+) -> Optional[str]:
     if not energy_res.get("available"):
         return None
     df = energy_res["dataframe"]
@@ -81,7 +94,6 @@ def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Option
     if not candidate_panels:
         return None
 
-    # Filter out constant NVT density/volume panels when dynamic panels exist
     panels = []
     nvt_notes = []
     for col, ylabel, color, smooth_col, skip_if_const in candidate_panels:
@@ -115,6 +127,8 @@ def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Option
             ax.plot(t, df[smooth_col].to_numpy(dtype=np.float64), color=color, lw=2.0, label="Rolling Mean")
         if col == "T_K" and "T_target_K" in df.columns:
             ax.plot(t, df["T_target_K"].to_numpy(dtype=np.float64), "--", color="black", lw=1.0, alpha=0.7, label="Target T")
+        if prod_start_ps is not None and prod_start_ps > float(t[0]):
+            ax.axvline(prod_start_ps, color="#222222", ls="--", lw=1.2, alpha=0.8, label=f"Analysis start ({prod_start_ps:.1f} ps)")
         for sb in step_bounds[1:]:
             ax.axvline(sb, color="gray", ls=":", lw=0.7, alpha=0.6)
         ax.set_ylabel(ylabel)
@@ -134,17 +148,20 @@ def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Option
 
 
 def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str]:
+    """2x2 MSD & Diffusion diagnostic figure:
+      (a) Linear MSD with auto-detected linear region & Einstein fit line
+      (b) Log-Log MSD with Slope=1 (Fickian) reference
+      (c) Local diffusive exponent beta(dt) = d(ln MSD)/d(ln dt) for linear-region identification
+      (d) Non-Gaussian parameter alpha_2(t)
+    """
     if not msd_res.get("available") or not msd_res.get("species"):
         return None
 
     lags = msd_res["lags_ps"]
     species_map = msd_res["species"]
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.4))
-    ax_lin, ax_log, ax_slide, ax_ngp = axes.ravel()
-
-    all_caged = all(d["fit"].get("regime") == "caged" for d in species_map.values())
-    fit_window_shaded = False
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 8.6))
+    ax_lin, ax_log, ax_beta, ax_ngp = axes.ravel()
 
     for sp, data in species_map.items():
         c = SPECIES_COLORS.get(sp, "#333333")
@@ -153,84 +170,80 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
         regime = fit.get("regime", "unknown")
         is_diff = bool(fit.get("is_diffusive", False))
         d_cm2 = fit.get("D_cm2_per_s", float("nan"))
-        rmsd = fit.get("rmsd_max_reliable_A", float("nan"))
-
-        if not fit_window_shaded and np.isfinite(fit.get("fit_t_start_ps", float("nan"))) and np.isfinite(fit.get("fit_t_end_ps", float("nan"))):
-            ax_lin.axvspan(fit["fit_t_start_ps"], fit["fit_t_end_ps"], color="#888888", alpha=0.08, label="Fit window")
-            fit_window_shaded = True
+        beta_fit = fit.get("beta_loglog", float("nan"))
+        r2_fit = fit.get("r2", float("nan"))
+        t0_f = fit.get("fit_t_start_ps", float("nan"))
+        t1_f = fit.get("fit_t_end_ps", float("nan"))
 
         if is_diff and np.isfinite(d_cm2):
-            d_label = f"{sp} (D={d_cm2:.2e} cm²/s, diffusive)"
-        elif regime == "subdiffusive" and np.isfinite(d_cm2):
-            d_label = f"{sp} (D_app={d_cm2:.2e}, subdiff., RMSD={rmsd:.2f} Å)"
+            d_label = f"{sp}: D={d_cm2:.2e} cm²/s (β={beta_fit:.2f}, R²={r2_fit:.2f})"
+        elif np.isfinite(d_cm2) and d_cm2 > 0:
+            d_label = f"{sp}: D_app={d_cm2:.2e} cm²/s [{regime}, β={beta_fit:.2f}]"
         else:
-            d_label = f"{sp} (caged, RMSD={rmsd:.2f} Å)"
+            d_ub = fit.get("D_upper_bound_cm2_per_s", float("nan"))
+            d_label = f"{sp}: D≤{d_ub:.2e} cm²/s [{regime}, β={beta_fit:.2f}]"
 
-        ax_lin.plot(lags, msd, color=c, label=d_label)
+        ax_lin.plot(lags, msd, color=c, lw=1.9, label=d_label)
 
-        # Only overlay linear Einstein fit when diffusive or subdiffusive with positive slope
-        if (is_diff or regime == "subdiffusive") and np.isfinite(fit.get("D_A2_per_ps", float("nan"))) and fit["D_A2_per_ps"] > 0:
-            mask = (lags >= fit["fit_t_start_ps"]) & (lags <= fit["fit_t_end_ps"])
-            ax_lin.plot(
-                lags[mask],
-                6.0 * fit["D_A2_per_ps"] * lags[mask] + fit["intercept_A2"],
-                "--" if is_diff else ":",
-                color=c,
-                lw=1.3,
-                alpha=0.85,
-            )
+        # Always draw the Einstein fit line on the selected window whenever slope > 0
+        if np.isfinite(fit.get("D_A2_per_ps", float("nan"))) and fit["D_A2_per_ps"] > 0 and np.isfinite(t0_f) and np.isfinite(t1_f):
+            mask = (lags >= t0_f) & (lags <= t1_f)
+            if np.any(mask):
+                ax_lin.plot(
+                    lags[mask],
+                    6.0 * fit["D_A2_per_ps"] * lags[mask] + fit["intercept_A2"],
+                    "--",
+                    color=c,
+                    lw=1.35,
+                    alpha=0.9,
+                )
+                ax_lin.axvspan(t0_f, t1_f, color=c, alpha=0.05)
 
         pos_m = (lags > 0) & (msd > 0)
         if np.any(pos_m):
-            beta = fit.get("beta_loglog", float("nan"))
-            b_lbl = f"{sp} (β={beta:.2f}, {regime})" if np.isfinite(beta) else sp
-            ax_log.loglog(lags[pos_m], msd[pos_m], color=c, label=b_lbl)
+            b_lbl = f"{sp} (fit [{t0_f:.0f}–{t1_f:.0f} ps], β={beta_fit:.2f})" if np.isfinite(beta_fit) else sp
+            ax_log.loglog(lags[pos_m], msd[pos_m], color=c, lw=1.8, label=b_lbl)
 
-        sl = data["sliding_D"]
-        if len(sl.get("t_mid_ps", [])) > 0:
-            if all_caged and "msd_win_end_A2" in sl and len(sl["msd_win_end_A2"]) == len(sl["t_mid_ps"]):
-                win_rmsd = np.sqrt(np.maximum(0.0, sl["msd_win_end_A2"]))
-                ax_slide.plot(sl["t_mid_ps"], win_rmsd, "o-", color=c, label=sp)
-            else:
-                ax_slide.plot(sl["t_mid_ps"], sl["D_cm2_per_s"], "o-", color=c, label=sp)
+        lb = data.get("local_beta", {})
+        if len(lb.get("lags_ps", [])) > 1:
+            ax_beta.semilogx(lb["lags_ps"], lb["beta"], color=c, lw=1.7, label=f"{sp} (win β={beta_fit:.2f})")
 
         ngp = data["ngp_vanhove"]
         if ngp.get("available"):
             ax_ngp.plot(ngp["lags_ps"], ngp["alpha2"], color=c, label=sp)
 
+    # Reference slope=1 line on log-log plot
     if len(lags) > 2:
         t_ref = np.array([lags[1], lags[-1]])
         y_vals = [d["msd_total_A2"][1] for d in species_map.values() if len(d["msd_total_A2"]) > 1 and d["msd_total_A2"][1] > 0]
         if y_vals:
             y0 = float(np.median(y_vals))
-            ax_log.loglog(t_ref, y0 * (t_ref / t_ref[0]), "k:", lw=1.2, alpha=0.65, label="Slope = 1 (Fickian)")
+            ax_log.loglog(t_ref, y0 * (t_ref / t_ref[0]), "k:", lw=1.3, alpha=0.75, label="Slope = 1 (Fickian)")
 
     max_lag_ps = float(lags[-1]) if len(lags) else 0.0
-    ax_lin.set_title(f"(a) Mean Squared Displacement (reliable Δt ≤ {max_lag_ps:.0f} ps)")
+    ax_lin.set_title(f"(a) Linear MSD & Einstein Fit (reliable Δt ≤ {max_lag_ps:.0f} ps)")
     ax_lin.set_xlabel("Lag Time Δt (ps)")
     ax_lin.set_ylabel("MSD (Å²)")
     ax_lin.set_ylim(bottom=0.0)
     ax_lin.grid(True, ls="--", alpha=0.3)
-    ax_lin.legend(frameon=False, fontsize=8)
+    ax_lin.legend(frameon=False, fontsize=7.8, loc="upper left")
 
-    ax_log.set_title("(b) Log-Log MSD & Diffusive Exponent β")
+    ax_log.set_title("(b) Log-Log MSD & Diffusive Scaling")
     ax_log.set_xlabel("Lag Time Δt (ps)")
     ax_log.set_ylabel("MSD (Å²)")
     ax_log.grid(True, which="both", ls="--", alpha=0.25)
-    ax_log.legend(frameon=False, fontsize=8)
+    ax_log.legend(frameon=False, fontsize=7.8, loc="upper left")
 
-    if all_caged:
-        ax_slide.set_title("(c) Time-Windowed Local RMSD (Caged Regime)")
-        ax_slide.set_xlabel("Window Midpoint Time (ps)")
-        ax_slide.set_ylabel("Window RMSD (Å)")
-        ax_slide.set_ylim(bottom=0.0)
-    else:
-        ax_slide.set_title("(c) Time-Windowed Apparent Diffusivity D_eff(t)")
-        ax_slide.set_xlabel("Window Midpoint Time (ps)")
-        ax_slide.set_ylabel("D_eff (cm²/s)")
-        ax_slide.set_ylim(bottom=0.0)
-    ax_slide.grid(True, ls="--", alpha=0.3)
-    ax_slide.legend(frameon=False, fontsize=8)
+    ax_beta.axhspan(0.85, 1.15, color="#2CA02C", alpha=0.12, label="Fickian linear band (0.85–1.15)")
+    ax_beta.axhline(1.0, color="#2CA02C", ls="--", lw=1.1, alpha=0.8)
+    ax_beta.axhline(0.4, color="#FF7F0E", ls=":", lw=1.0, alpha=0.75, label="Caged threshold (β=0.40)")
+    ax_beta.axhline(0.0, color="black", ls="-", lw=0.7, alpha=0.4)
+    ax_beta.set_title("(c) Local Diffusive Exponent β(Δt) = d(ln MSD)/d(ln Δt)")
+    ax_beta.set_xlabel("Lag Time Δt (ps)")
+    ax_beta.set_ylabel("Local Slope β(Δt)")
+    ax_beta.set_ylim(-0.2, 1.5)
+    ax_beta.grid(True, which="both", ls="--", alpha=0.25)
+    ax_beta.legend(frameon=False, fontsize=7.6, loc="upper right")
 
     ax_ngp.set_title("(d) Non-Gaussian Parameter α₂(t)")
     ax_ngp.set_xlabel("Lag Time Δt (ps)")
@@ -506,6 +519,98 @@ def plot_residence_and_solvation(res_data: Dict[str, object], outpath: str) -> O
     ax_spec.grid(True, ls="--", alpha=0.3)
     if speciation:
         ax_spec.legend(frameon=False, fontsize=7.8, ncol=2)
+
+    fig.tight_layout()
+    fig.savefig(outpath)
+    plt.close(fig)
+    return outpath
+
+
+def plot_coordination_transfer(coord_res: Dict[str, object], outpath: str) -> Optional[str]:
+    """2x2 Chemical-Environment Evolution & Ligand-Transfer figure for Mn and Li."""
+    if not coord_res.get("available") or not coord_res.get("centers"):
+        return None
+
+    centers = coord_res["centers"]
+    n_frames = int(coord_res.get("n_frames", 1))
+    smooth_win = max(5, min(31, (n_frames // 25) | 1)) if n_frames >= 40 else 1
+    cmap_fallback = plt.cm.tab10
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.8, 8.6))
+    ax_mn, ax_li, ax_jac, ax_half = axes.ravel()
+
+    def _plot_center_groups(ax, center_name: str, panel_tag: str):
+        if center_name not in centers:
+            ax.axis("off")
+            return
+        cd = centers[center_name]
+        t_arr = cd["times_ps"]
+        t_mid = 0.5 * (float(t_arr[0]) + float(t_arr[-1]))
+        groups_sorted = sorted(cd["group_summary"].items(), key=lambda kv: -kv[1]["mean"])
+        for gi, (grp, gstat) in enumerate(groups_sorted):
+            y = cd["group_cn_t"][grp]
+            col = GROUP_COLORS.get(grp, cmap_fallback(gi % 10))
+            if smooth_win > 1:
+                ax.plot(t_arr, y, color=col, alpha=0.22, lw=0.8)
+                ax.plot(t_arr, _rolling_mean(y, smooth_win), color=col, lw=1.9,
+                        label=f"{grp} ({gstat['mean']:.2f})")
+            else:
+                ax.plot(t_arr, y, color=col, lw=1.8, label=f"{grp} ({gstat['mean']:.2f})")
+        if n_frames > 4:
+            ax.axvline(t_mid, color="gray", ls=":", lw=1.0, alpha=0.75)
+        ax.set_title(f"{panel_tag} {center_name} First-Shell Chemical Groups (Total CN={cd['total_cn_mean']:.2f})")
+        ax.set_xlabel("Time (ps)")
+        ax.set_ylabel("Mean CN per Ion")
+        ax.grid(True, ls="--", alpha=0.3)
+        ax.legend(frameon=False, fontsize=7.8, ncol=2)
+
+    _plot_center_groups(ax_mn, "Mn", "(a)")
+    _plot_center_groups(ax_li, "Li", "(b)")
+
+    # (c) Shell Retention / Transfer: Jaccard Similarity J(t) vs t=0
+    for cname, cd in centers.items():
+        c = SPECIES_COLORS.get(cname, "#333333")
+        t_arr = cd["times_ps"]
+        j_t = cd["jaccard_t"]
+        if smooth_win > 1:
+            ax_jac.plot(t_arr, j_t, color=c, alpha=0.25, lw=0.9)
+            ax_jac.plot(t_arr, _rolling_mean(j_t, smooth_win), color=c, lw=2.0,
+                        label=f"{cname}: J_end={cd['jaccard_init_final_mean']:.2f} ({cd['transfer_status']})")
+        else:
+            ax_jac.plot(t_arr, j_t, color=c, lw=2.0,
+                        label=f"{cname}: J_end={cd['jaccard_init_final_mean']:.2f} ({cd['transfer_status']})")
+    ax_jac.axhline(0.90, color="#2CA02C", ls="--", lw=0.9, alpha=0.7, label="Locked threshold (0.90)")
+    ax_jac.set_title("(c) Coordination Shell Retention vs t=0 (Jaccard Similarity)")
+    ax_jac.set_xlabel("Time (ps)")
+    ax_jac.set_ylabel("Jaccard Similarity J(t)")
+    ax_jac.set_ylim(-0.02, 1.05)
+    ax_jac.grid(True, ls="--", alpha=0.3)
+    ax_jac.legend(frameon=False, fontsize=7.8, loc="lower left")
+
+    # (d) 1st-Half vs 2nd-Half NVT Stationarity Comparison by Chemical Group
+    bar_labels, v1_list, v2_list = [], [], []
+    for cname in ("Mn", "Li"):
+        if cname not in centers:
+            continue
+        cd = centers[cname]
+        top_grps = sorted(cd["group_summary"].items(), key=lambda kv: -kv[1]["mean"])[:4]
+        for grp, gs in top_grps:
+            bar_labels.append(f"{cname}\n{grp}")
+            v1_list.append(gs["first_half_mean"])
+            v2_list.append(gs["second_half_mean"])
+    if bar_labels:
+        x = np.arange(len(bar_labels))
+        w = 0.36
+        ax_half.bar(x - w / 2, v1_list, width=w, label="1st Half", color="#4C72B0", alpha=0.88, edgecolor="black", lw=0.6)
+        ax_half.bar(x + w / 2, v2_list, width=w, label="2nd Half", color="#DD8452", alpha=0.88, edgecolor="black", lw=0.6)
+        ax_half.set_xticks(x)
+        ax_half.set_xticklabels(bar_labels, fontsize=7.5)
+        ax_half.set_ylabel("Mean Coordination Number")
+        ax_half.set_title("(d) NVT Stationarity: 1st Half vs 2nd Half Coordination")
+        ax_half.grid(True, axis="y", ls="--", alpha=0.3)
+        ax_half.legend(frameon=False, fontsize=8.2)
+    else:
+        ax_half.axis("off")
 
     fig.tight_layout()
     fig.savefig(outpath)
