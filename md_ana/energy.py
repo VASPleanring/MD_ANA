@@ -37,8 +37,8 @@ def analyze_energy_evolution(
 ) -> Dict[str, object]:
     """Analyze time evolution of energy, temperature, density, pressure, and bond guard.
 
-    Prefers `timeseries.csv` produced by `equil21_fast.py`. Falls back to per-frame
-    properties extracted from `traj` if `ts_df` is unavailable.
+    Prefers `timeseries.csv` / `prod_timeseries.csv` produced by `equil21_fast.py` or `run_prod_md.py`.
+    Falls back to per-frame properties extracted from `traj` (including `T_K` if present) if unavailable.
     """
     if ts_df is None or ts_df.empty:
         if traj is None:
@@ -49,8 +49,10 @@ def analyze_energy_evolution(
             "rho_gcm3": traj.densities_gcm3(),
             "L_A": np.cbrt(traj.volumes()),
         }
-        if traj.energies_eV is not None:
+        if traj.energies_eV is not None and np.any(np.isfinite(traj.energies_eV)):
             data["E_model_eV"] = traj.energies_eV
+        if traj.temperatures_K is not None and np.any(np.isfinite(traj.temperatures_K)):
+            data["T_K"] = traj.temperatures_K
         df = pd.DataFrame(data)
         source = "trajectory"
         n_atoms = n_atoms or traj.n_atoms
@@ -61,19 +63,22 @@ def analyze_energy_evolution(
             n_atoms = traj.n_atoms
 
     df = df.sort_values("t_ps").reset_index(drop=True)
+    # Drop consecutive duplicate timestamps if present (e.g. legacy double frame 0)
+    if len(df) > 1 and "t_ps" in df.columns:
+        t_vals = pd.to_numeric(df["t_ps"], errors="coerce").to_numpy(dtype=np.float64)
+        keep = np.ones(len(df), dtype=bool)
+        keep[1:] = np.diff(t_vals) > 1e-12
+        if not np.all(keep):
+            df = df.loc[keep].reset_index(drop=True)
+
+    win = min(rolling_window, max(1, len(df)))
     if "E_model_eV" in df.columns and n_atoms and n_atoms > 0:
         df["E_per_atom_eV"] = df["E_model_eV"] / float(n_atoms)
-        df["E_model_smooth_eV"] = df["E_model_eV"].rolling(
-            window=min(rolling_window, max(1, len(df))), min_periods=1, center=True
-        ).mean()
+        df["E_model_smooth_eV"] = df["E_model_eV"].rolling(window=win, min_periods=1, center=True).mean()
     if "T_K" in df.columns:
-        df["T_smooth_K"] = df["T_K"].rolling(
-            window=min(rolling_window, max(1, len(df))), min_periods=1, center=True
-        ).mean()
+        df["T_smooth_K"] = df["T_K"].rolling(window=win, min_periods=1, center=True).mean()
     if "rho_gcm3" in df.columns:
-        df["rho_smooth_gcm3"] = df["rho_gcm3"].rolling(
-            window=min(rolling_window, max(1, len(df))), min_periods=1, center=True
-        ).mean()
+        df["rho_smooth_gcm3"] = df["rho_gcm3"].rolling(window=win, min_periods=1, center=True).mean()
 
     t_arr = df["t_ps"].to_numpy(dtype=np.float64)
     summary: Dict[str, object] = {

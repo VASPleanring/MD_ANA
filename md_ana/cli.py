@@ -61,6 +61,20 @@ def _json_safe(obj):
     return obj
 
 
+def _format_tau_md(fit: Dict[str, object]) -> str:
+    status = fit.get("status", "")
+    tau_m = fit.get("tau_mean_ps", float("nan"))
+    c_end = fit.get("c_end", float("nan"))
+    t_lb = fit.get("tau_lower_bound_ps", float("nan"))
+    if status == "fitted" and np.isfinite(tau_m):
+        return f"{tau_m:.2f}"
+    if status == "locked" and np.isfinite(t_lb):
+        return f"> {t_lb:.0f} (C={c_end:.3f})"
+    if status == "slow_decay" and np.isfinite(t_lb):
+        return f"≫ {t_lb:.0f} (C={c_end:.3f})"
+    return "N/A"
+
+
 def _write_csv_tables(outdir: str, energy_res: Dict, msd_res: Dict, rdf_res: Dict, res_data: Dict) -> List[str]:
     csv_dir = os.path.join(outdir, "tables")
     os.makedirs(csv_dir, exist_ok=True)
@@ -149,16 +163,26 @@ def _write_markdown_report(
     # 3. MSD & Diffusion
     lines.append("## 3. Mn / Li 均方位移 (MSD) 与扩散系数")
     if msd_res.get("available") and msd_res.get("species"):
-        lines.append("| 物种 | 原子数 | D (cm²/s) | ±误差 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) | α₂ 峰值 |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append(f"- 可靠滞后时间窗口: **0 – {msd_res.get('max_lag_ps', 0):.1f} ps** (总轨迹的 {int(msd_res.get('max_lag_frac', 0.5)*100)}%，已截断尾部高噪声滞后)")
+        lines.append("")
+        lines.append("| 物种 | 原子数 | 传输机制 | RMSD (Å) | D (cm²/s) | ±误差 (cm²/s) | R² | 对数斜率 β | σ_NE (mS/cm) | α₂ 峰值 |")
+        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+        any_non_diff = False
         for sp, d in msd_res["species"].items():
             f = d["fit"]
+            regime = f.get("regime", "unknown")
+            if not f.get("is_diffusive", False):
+                any_non_diff = True
             a2max = d["ngp_vanhove"].get("alpha2_max", float("nan"))
+            rmsd_val = f.get("rmsd_max_reliable_A", float("nan"))
+            d_str = f"{f['D_cm2_per_s']:.3e}" if f.get("is_diffusive", False) else f"≤ {f['D_cm2_per_s']:.2e} (表观)"
             lines.append(
-                f"| **{sp}** | {d['count']} | {f['D_cm2_per_s']:.3e} | {f['D_err_cm2_per_s']:.2e} | "
+                f"| **{sp}** | {d['count']} | `{regime}` | {rmsd_val:.2f} | {d_str} | {f['D_err_cm2_per_s']:.2e} | "
                 f"{f['r2']:.4f} | {f['beta_loglog']:.2f} | {d['sigma_NE_mS_cm']:.4f} | {a2max:.2f} |"
             )
         lines.append(f"\n- 估算总 Nernst-Einstein 离子电导率 ({msd_res['temperature_K']:.1f} K): **{msd_res['sigma_NE_total_mS_cm']:.4f} mS/cm**")
+        if any_non_diff:
+            lines.append("- **物理解读提示**: 当前温度/时长下部分或全部离子处于 `caged`（笼效应局域振动）或 `subdiffusive`（亚扩散）状态（β < 0.85 或 RMSD < 1 Å），尚未进入真正 Fickian 线性扩散区。表中 $D$ 仅作表观上限参考；如需定量室温扩散系数，建议提高采样温度（如 360–450 K）配合 Arrhenius 外推，或延长生产轨迹至纳秒级。")
     else:
         lines.append(f"- 跳过 MSD 分析（{msd_res.get('reason', '帧数不足')}）。")
     lines.append("")
@@ -177,12 +201,16 @@ def _write_markdown_report(
     # 5. Residence Time & Solvation
     lines.append("## 5. Mn / Li 停留时间与溶剂化壳层演化")
     if res_data.get("available") and res_data.get("pairs"):
+        lines.append(f"- 可靠自相关滞后窗口: **0 – {res_data.get('max_lag_ps', 0):.1f} ps** (当窗口末端存活率 $C > 0.85$ 时标记为强配位锁定态 `> T_max`，避免 KWW 失真外推)")
+        lines.append("")
         lines.append("| 配位对 | 截断半径 (Å) | 平均 CN | 间歇 ⟨τ_I⟩ (ps) | 连续 ⟨τ_C⟩ (ps) | 平均驻留时长 (ps) | 配体交换速率 (/ps) |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for pname, p in res_data["pairs"].items():
+            tau_i_str = _format_tau_md(p["fit_intermittent"])
+            tau_c_str = _format_tau_md(p["fit_continuous"])
             lines.append(
                 f"| **{pname}** | {p['cutoff_A']:.2f} | {p['cn_mean']:.2f} ± {p['cn_std']:.2f} | "
-                f"{p['fit_intermittent']['tau_mean_ps']:.2f} | {p['fit_continuous']['tau_mean_ps']:.2f} | "
+                f"{tau_i_str} | {tau_c_str} | "
                 f"{p['dwell_stats']['mean_dwell_ps']:.2f} | {p['exchange_rate_per_ps']:.4f} |"
             )
         if res_data.get("speciation"):
@@ -208,7 +236,6 @@ def _write_markdown_report(
     return report_path
 
 
-
 def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_res: Dict, res_data: Dict, figures: List[str]) -> str:
     lines = [
         "=== MD_ANA Run Diagnostic Feedback ===",
@@ -219,7 +246,6 @@ def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_
         f"Residence ACF available: {int(res_data.get('n_frames', 0)) >= 4}",
         f"Figures generated: {[os.path.basename(x) for x in figures]}",
     ]
-    # Inspect sibling directory if a single-frame file was passed
     if traj_info.get("n_frames", 0) < 4 and os.path.isfile(traj_arg):
         parent = os.path.dirname(os.path.abspath(traj_arg))
         sibs = sorted(f for f in os.listdir(parent) if f.endswith((".xyz", ".extxyz", ".traj", ".csv")))
@@ -232,13 +258,28 @@ def _write_diagnostic_feedback(outdir: str, traj_arg: str, traj_info: Dict, msd_
     return diag_path
 
 
+def _discover_timeseries(traj_arg: str, explicit_ts: Optional[str]) -> Optional[str]:
+    """Find timeseries CSV automatically when --timeseries is omitted."""
+    if explicit_ts:
+        return explicit_ts
+    if os.path.isdir(traj_arg):
+        return traj_arg
+    if os.path.isfile(traj_arg):
+        parent = os.path.dirname(os.path.abspath(traj_arg))
+        for fname in ("prod_timeseries.csv", "timeseries.csv"):
+            cand = os.path.join(parent, fname)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="MD 后处理与时间演化分析工具 (适配 equil21_fast.py 与 extxyz/ASE 轨迹)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--traj", required=True, help="轨迹文件 (.xyz/.extxyz/.traj) 或 equil21_fast.py 输出目录")
-    p.add_argument("--timeseries", default=None, help="equil21_fast.py 的 timeseries.csv 或其所在目录")
+    p.add_argument("--timeseries", default=None, help="equil21_fast.py/run_prod_md.py 的 timeseries.csv 或其所在目录 (留空将自动检测同目录)")
     p.add_argument("--outdir", default="md_analysis_out", help="分析结果输出目录")
     p.add_argument("--dt-frame-ps", type=float, default=1.0, help="轨迹相邻两帧时间间隔 (ps, 仅当轨迹不含时间戳时使用)")
     p.add_argument("--start", type=int, default=0, help="起始帧索引")
@@ -250,7 +291,8 @@ def parse_args(argv=None):
     p.add_argument("--cutoffs", default=None, help="手动指定截断半径 (Å), 如 'Mn-O:2.75,Li-O:2.65'")
     p.add_argument("--r-max", type=float, default=10.0, help="RDF 最大截断半径 (Å)")
     p.add_argument("--dr", type=float, default=0.05, help="RDF 径向步长 (Å)")
-    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=[0.2, 0.7], help="MSD 线性拟合区间比例")
+    p.add_argument("--msd-fit-frac", type=float, nargs=2, default=[0.1, 0.5], help="MSD 线性拟合区间比例 (相对于总轨迹时长)")
+    p.add_argument("--max-lag-frac", type=float, default=0.5, help="MSD 与停留时间自相关函数的最大可靠滞后比例 (默认 0.5)")
     p.add_argument("--temperature", type=float, default=298.0, help="温度 (K), 用于 Nernst-Einstein 电导率估算")
     p.add_argument("--grace-frames", type=int, default=1, help="连续停留时间容忍短暂断开的帧数 (消除热抖动)")
     p.add_argument("--no-remove-com", action="store_true", help="关闭质心漂移扣除")
@@ -280,12 +322,14 @@ def main(argv=None) -> int:
     }
     print(f"[md_ana] Loaded {traj.n_frames} frames, {traj.n_atoms} atoms, composition={comp}")
 
-    # 1. Energy & thermodynamics
+    # 1. Energy & thermodynamics (auto-discover sibling prod_timeseries.csv / timeseries.csv)
     ts_df = None
-    ts_src = args.timeseries or (args.traj if os.path.isdir(args.traj) else None)
+    ts_src = _discover_timeseries(args.traj, args.timeseries)
     if ts_src:
         logs = load_equil21_logs(ts_src)
         ts_df = logs.get("timeseries")
+        if ts_df is not None and not ts_df.empty:
+            print(f"[md_ana] Loaded timeseries log: {ts_src} ({len(ts_df)} rows)")
     energy_res = analyze_energy_evolution(ts_df=ts_df, traj=traj, n_atoms=traj.n_atoms)
 
     # 2. MSD & Diffusion
@@ -296,6 +340,7 @@ def main(argv=None) -> int:
         species_list=species_list,
         remove_com=not args.no_remove_com,
         fit_frac=tuple(args.msd_fit_frac),
+        max_lag_frac=args.max_lag_frac,
         temperature_K=args.temperature,
         n_windows=args.msd_windows,
         unwrapped=unwrapped,
@@ -314,6 +359,7 @@ def main(argv=None) -> int:
         cutoffs=manual_cutoffs,
         rdf_results=rdf_res,
         grace_frames=args.grace_frames,
+        max_lag_frac=args.max_lag_frac,
     )
 
     # 5. Figures

@@ -40,6 +40,7 @@ class Trajectory:
     times_ps: np.ndarray           # (T,) float64, ps
     pbc: np.ndarray                # (3,) bool
     energies_eV: Optional[np.ndarray] = None      # (T,) float64 or None
+    temperatures_K: Optional[np.ndarray] = None   # (T,) float64 or None
     momenta: Optional[np.ndarray] = None          # (T, N, 3) float64 or None
     metadata: Dict = dataclasses.field(default_factory=dict)
 
@@ -80,6 +81,7 @@ class Trajectory:
             times_ps=self.times_ps[sl].copy(),
             pbc=self.pbc.copy(),
             energies_eV=None if self.energies_eV is None else self.energies_eV[sl].copy(),
+            temperatures_K=None if self.temperatures_K is None else self.temperatures_K[sl].copy(),
             momenta=None if self.momenta is None else self.momenta[sl].copy(),
             metadata=dict(self.metadata),
         )
@@ -126,10 +128,12 @@ def load_extxyz(
     cells_list: List[np.ndarray] = []
     times_list: List[float] = []
     energies_list: List[float] = []
+    temps_list: List[float] = []
     momenta_list: List[np.ndarray] = []
     species_ref: Optional[np.ndarray] = None
     pbc_ref = np.array([True, True, True], dtype=bool)
     has_energy = True
+    has_temp = True
     has_momenta = True
 
     frame_idx = 0
@@ -203,6 +207,17 @@ def load_extxyz(
             if e_val is None:
                 has_energy = False
 
+            temp_val = None
+            for tk in ('T_K', 'temperature', 'temp', 'Temp'):
+                if tk in info:
+                    try:
+                        temp_val = float(info[tk])
+                        break
+                    except ValueError:
+                        pass
+            if temp_val is None:
+                has_temp = False
+
             sp_frame = []
             pos_frame = np.empty((n_atoms, 3), dtype=np.float64)
             mom_frame = np.empty((n_atoms, 3), dtype=np.float64) if mom_col is not None else None
@@ -229,6 +244,8 @@ def load_extxyz(
             times_list.append(t_val)
             if has_energy and e_val is not None:
                 energies_list.append(e_val)
+            if has_temp and temp_val is not None:
+                temps_list.append(temp_val)
             if has_momenta and mom_frame is not None:
                 momenta_list.append(mom_frame)
 
@@ -239,15 +256,41 @@ def load_extxyz(
     if not positions_list or species_ref is None:
         raise ValueError(f"No frames loaded from {path}")
 
+    times_arr = np.array(times_list, dtype=np.float64)
+    pos_arr = np.stack(positions_list, axis=0)
+    cell_arr = np.stack(cells_list, axis=0)
+    e_arr = np.array(energies_list, dtype=np.float64) if has_energy and len(energies_list) == len(positions_list) else None
+    t_arr = np.array(temps_list, dtype=np.float64) if has_temp and len(temps_list) == len(positions_list) else None
+    m_arr = np.stack(momenta_list, axis=0) if has_momenta and len(momenta_list) == len(positions_list) else None
+
+    # Deduplicate consecutive identical timestamps (e.g. duplicate t=0.0 snapshot)
+    n_dedup = 0
+    if len(times_arr) >= 2:
+        keep = np.ones(len(times_arr), dtype=bool)
+        keep[1:] = np.diff(times_arr) > 1e-12
+        n_dedup = int(np.sum(~keep))
+        if n_dedup > 0 and np.sum(keep) >= 1:
+            times_arr = times_arr[keep]
+            pos_arr = pos_arr[keep]
+            cell_arr = cell_arr[keep]
+            if e_arr is not None:
+                e_arr = e_arr[keep]
+            if t_arr is not None:
+                t_arr = t_arr[keep]
+            if m_arr is not None:
+                m_arr = m_arr[keep]
+
     return Trajectory(
         species=species_ref,
-        positions=np.stack(positions_list, axis=0),
-        cells=np.stack(cells_list, axis=0),
-        times_ps=np.array(times_list, dtype=np.float64),
+        positions=pos_arr,
+        cells=cell_arr,
+        times_ps=times_arr,
         pbc=pbc_ref,
-        energies_eV=np.array(energies_list, dtype=np.float64) if has_energy and len(energies_list) == len(positions_list) else None,
-        momenta=np.stack(momenta_list, axis=0) if has_momenta and len(momenta_list) == len(positions_list) else None,
-        metadata={"source": os.path.abspath(path), "format": "extxyz", "total_frames_scanned": frame_idx},
+        energies_eV=e_arr,
+        temperatures_K=t_arr,
+        momenta=m_arr,
+        metadata={"source": os.path.abspath(path), "format": "extxyz",
+                  "total_frames_scanned": frame_idx, "deduplicated_frames": n_dedup},
     )
 
 

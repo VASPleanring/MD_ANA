@@ -42,28 +42,64 @@ PAIR_COLORS = {
 }
 
 
+def _rolling_mean(y: np.ndarray, window: int) -> np.ndarray:
+    """Centered rolling mean without boundary drop-off."""
+    n = len(y)
+    if n < 3 or window <= 1:
+        return y
+    w = min(window, n)
+    if w % 2 == 0:
+        w = max(1, w - 1)
+    pad = w // 2
+    padded = np.pad(y.astype(np.float64), pad, mode="edge")
+    kernel = np.ones(w, dtype=np.float64) / float(w)
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _kww_curve(t: np.ndarray, tau: float, beta: float) -> np.ndarray:
+    return np.exp(-np.power(np.maximum(t, 0.0) / max(tau, 1e-12), beta))
+
+
 def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Optional[str]:
     if not energy_res.get("available"):
         return None
     df = energy_res["dataframe"]
-    t = df["t_ps"].to_numpy()
+    t = df["t_ps"].to_numpy(dtype=np.float64)
 
-    panels = []
-    if "E_model_eV" in df.columns:
-        panels.append(("E_model_eV", "Potential Energy (eV)", "#1F77B4", "E_model_smooth_eV"))
-    if "T_K" in df.columns:
-        panels.append(("T_K", "Temperature (K)", "#D62728", "T_smooth_K"))
-    if "rho_gcm3" in df.columns:
-        panels.append(("rho_gcm3", "Density (g/cm³)", "#2CA02C", "rho_smooth_gcm3"))
+    candidate_panels = []
+    if "E_model_eV" in df.columns and df["E_model_eV"].notna().any():
+        candidate_panels.append(("E_model_eV", "Potential Energy (eV)", "#1F77B4", "E_model_smooth_eV", False))
+    if "T_K" in df.columns and df["T_K"].notna().any():
+        candidate_panels.append(("T_K", "Temperature (K)", "#D62728", "T_smooth_K", False))
+    if "rho_gcm3" in df.columns and df["rho_gcm3"].notna().any():
+        candidate_panels.append(("rho_gcm3", "Density (g/cm³)", "#2CA02C", "rho_smooth_gcm3", True))
     if "P_bar" in df.columns and df["P_bar"].notna().any():
-        panels.append(("P_bar", "Pressure (bar)", "#9467BD", None))
-    elif "V_A3" in df.columns:
-        panels.append(("V_A3", "Volume (Å³)", "#9467BD", None))
+        candidate_panels.append(("P_bar", "Pressure (bar)", "#9467BD", None, False))
+    elif "V_A3" in df.columns and df["V_A3"].notna().any():
+        candidate_panels.append(("V_A3", "Volume (Å³)", "#9467BD", None, True))
 
-    if not panels:
+    if not candidate_panels:
         return None
 
-    fig, axes = plt.subplots(len(panels), 1, figsize=(8.8, 2.5 * len(panels)), sharex=True)
+    # Filter out constant NVT density/volume panels when dynamic panels exist
+    panels = []
+    nvt_notes = []
+    for col, ylabel, color, smooth_col, skip_if_const in candidate_panels:
+        y = df[col].to_numpy(dtype=np.float64)
+        is_const = np.nanstd(y) < 1e-10
+        if skip_if_const and is_const:
+            val = float(np.nanmean(y))
+            if col == "rho_gcm3":
+                nvt_notes.append(f"ρ={val:.4f} g/cm³")
+            elif col == "V_A3":
+                nvt_notes.append(f"V={val:.1f} Å³")
+            continue
+        panels.append((col, ylabel, color, smooth_col))
+
+    if not panels:
+        panels = [(c, yl, colr, sm) for c, yl, colr, sm, _ in candidate_panels]
+
+    fig, axes = plt.subplots(len(panels), 1, figsize=(8.8, max(3.2, 2.7 * len(panels))), sharex=True)
     if len(panels) == 1:
         axes = [axes]
 
@@ -82,10 +118,14 @@ def plot_energy_evolution(energy_res: Dict[str, object], outpath: str) -> Option
         for sb in step_bounds[1:]:
             ax.axvline(sb, color="gray", ls=":", lw=0.7, alpha=0.6)
         ax.set_ylabel(ylabel)
+        ax.ticklabel_format(axis="y", style="plain", useOffset=False)
         ax.grid(True, ls="--", alpha=0.3)
         ax.legend(loc="best", frameon=False)
 
-    axes[0].set_title("MD Energy & Thermodynamic Evolution")
+    title = "MD Energy & Thermodynamic Evolution"
+    if nvt_notes:
+        title += f" (NVT fixed: {', '.join(nvt_notes)})"
+    axes[0].set_title(title)
     axes[-1].set_xlabel("Time (ps)")
     fig.tight_layout()
     fig.savefig(outpath)
@@ -100,31 +140,59 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
     lags = msd_res["lags_ps"]
     species_map = msd_res["species"]
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.0, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.4))
     ax_lin, ax_log, ax_slide, ax_ngp = axes.ravel()
+
+    all_caged = all(d["fit"].get("regime") == "caged" for d in species_map.values())
+    fit_window_shaded = False
 
     for sp, data in species_map.items():
         c = SPECIES_COLORS.get(sp, "#333333")
         msd = data["msd_total_A2"]
         fit = data["fit"]
-        d_cm2 = fit["D_cm2_per_s"]
-        d_label = f"{sp} (D={d_cm2:.2e} cm²/s)" if np.isfinite(d_cm2) else sp
+        regime = fit.get("regime", "unknown")
+        is_diff = bool(fit.get("is_diffusive", False))
+        d_cm2 = fit.get("D_cm2_per_s", float("nan"))
+        rmsd = fit.get("rmsd_max_reliable_A", float("nan"))
+
+        if not fit_window_shaded and np.isfinite(fit.get("fit_t_start_ps", float("nan"))) and np.isfinite(fit.get("fit_t_end_ps", float("nan"))):
+            ax_lin.axvspan(fit["fit_t_start_ps"], fit["fit_t_end_ps"], color="#888888", alpha=0.08, label="Fit window")
+            fit_window_shaded = True
+
+        if is_diff and np.isfinite(d_cm2):
+            d_label = f"{sp} (D={d_cm2:.2e} cm²/s, diffusive)"
+        elif regime == "subdiffusive" and np.isfinite(d_cm2):
+            d_label = f"{sp} (D_app={d_cm2:.2e}, subdiff., RMSD={rmsd:.2f} Å)"
+        else:
+            d_label = f"{sp} (caged, RMSD={rmsd:.2f} Å)"
 
         ax_lin.plot(lags, msd, color=c, label=d_label)
-        if np.isfinite(fit["D_A2_per_ps"]):
+
+        # Only overlay linear Einstein fit when diffusive or subdiffusive with positive slope
+        if (is_diff or regime == "subdiffusive") and np.isfinite(fit.get("D_A2_per_ps", float("nan"))) and fit["D_A2_per_ps"] > 0:
             mask = (lags >= fit["fit_t_start_ps"]) & (lags <= fit["fit_t_end_ps"])
-            ax_lin.plot(lags[mask], 6.0 * fit["D_A2_per_ps"] * lags[mask] + fit["intercept_A2"],
-                        "--", color=c, lw=1.2, alpha=0.85)
+            ax_lin.plot(
+                lags[mask],
+                6.0 * fit["D_A2_per_ps"] * lags[mask] + fit["intercept_A2"],
+                "--" if is_diff else ":",
+                color=c,
+                lw=1.3,
+                alpha=0.85,
+            )
 
         pos_m = (lags > 0) & (msd > 0)
         if np.any(pos_m):
-            beta = fit["beta_loglog"]
-            b_lbl = f"{sp} (β={beta:.2f})" if np.isfinite(beta) else sp
+            beta = fit.get("beta_loglog", float("nan"))
+            b_lbl = f"{sp} (β={beta:.2f}, {regime})" if np.isfinite(beta) else sp
             ax_log.loglog(lags[pos_m], msd[pos_m], color=c, label=b_lbl)
 
         sl = data["sliding_D"]
-        if len(sl["t_mid_ps"]) > 0:
-            ax_slide.plot(sl["t_mid_ps"], sl["D_cm2_per_s"], "o-", color=c, label=sp)
+        if len(sl.get("t_mid_ps", [])) > 0:
+            if all_caged and "msd_win_end_A2" in sl and len(sl["msd_win_end_A2"]) == len(sl["t_mid_ps"]):
+                win_rmsd = np.sqrt(np.maximum(0.0, sl["msd_win_end_A2"]))
+                ax_slide.plot(sl["t_mid_ps"], win_rmsd, "o-", color=c, label=sp)
+            else:
+                ax_slide.plot(sl["t_mid_ps"], sl["D_cm2_per_s"], "o-", color=c, label=sp)
 
         ngp = data["ngp_vanhove"]
         if ngp.get("available"):
@@ -132,34 +200,44 @@ def plot_msd_diffusion(msd_res: Dict[str, object], outpath: str) -> Optional[str
 
     if len(lags) > 2:
         t_ref = np.array([lags[1], lags[-1]])
-        y_mid = np.median([np.median(d["msd_total_A2"][1:]) for d in species_map.values() if len(d["msd_total_A2"]) > 1])
-        if np.isfinite(y_mid) and y_mid > 0:
-            ax_log.loglog(t_ref, y_mid * (t_ref / np.sqrt(t_ref[0] * t_ref[1])), "k:", lw=1.1, alpha=0.6, label="Slope = 1 (Diffusive)")
+        y_vals = [d["msd_total_A2"][1] for d in species_map.values() if len(d["msd_total_A2"]) > 1 and d["msd_total_A2"][1] > 0]
+        if y_vals:
+            y0 = float(np.median(y_vals))
+            ax_log.loglog(t_ref, y0 * (t_ref / t_ref[0]), "k:", lw=1.2, alpha=0.65, label="Slope = 1 (Fickian)")
 
-    ax_lin.set_title("(a) Mean Squared Displacement (MSD)")
+    max_lag_ps = float(lags[-1]) if len(lags) else 0.0
+    ax_lin.set_title(f"(a) Mean Squared Displacement (reliable Δt ≤ {max_lag_ps:.0f} ps)")
     ax_lin.set_xlabel("Lag Time Δt (ps)")
     ax_lin.set_ylabel("MSD (Å²)")
+    ax_lin.set_ylim(bottom=0.0)
     ax_lin.grid(True, ls="--", alpha=0.3)
-    ax_lin.legend(frameon=False)
+    ax_lin.legend(frameon=False, fontsize=8)
 
     ax_log.set_title("(b) Log-Log MSD & Diffusive Exponent β")
     ax_log.set_xlabel("Lag Time Δt (ps)")
     ax_log.set_ylabel("MSD (Å²)")
     ax_log.grid(True, which="both", ls="--", alpha=0.25)
-    ax_log.legend(frameon=False)
+    ax_log.legend(frameon=False, fontsize=8)
 
-    ax_slide.set_title("(c) Time-Windowed Effective Diffusivity D(t)")
-    ax_slide.set_xlabel("Window Midpoint Time (ps)")
-    ax_slide.set_ylabel("D_eff (cm²/s)")
+    if all_caged:
+        ax_slide.set_title("(c) Time-Windowed Local RMSD (Caged Regime)")
+        ax_slide.set_xlabel("Window Midpoint Time (ps)")
+        ax_slide.set_ylabel("Window RMSD (Å)")
+        ax_slide.set_ylim(bottom=0.0)
+    else:
+        ax_slide.set_title("(c) Time-Windowed Apparent Diffusivity D_eff(t)")
+        ax_slide.set_xlabel("Window Midpoint Time (ps)")
+        ax_slide.set_ylabel("D_eff (cm²/s)")
+        ax_slide.set_ylim(bottom=0.0)
     ax_slide.grid(True, ls="--", alpha=0.3)
-    ax_slide.legend(frameon=False)
+    ax_slide.legend(frameon=False, fontsize=8)
 
     ax_ngp.set_title("(d) Non-Gaussian Parameter α₂(t)")
     ax_ngp.set_xlabel("Lag Time Δt (ps)")
     ax_ngp.set_ylabel("α₂(t)")
     ax_ngp.axhline(0.0, color="black", ls=":", lw=0.9)
     ax_ngp.grid(True, ls="--", alpha=0.3)
-    ax_ngp.legend(frameon=False)
+    ax_ngp.legend(frameon=False, fontsize=8)
 
     fig.tight_layout()
     fig.savefig(outpath)
@@ -246,7 +324,6 @@ def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) ->
     fig, axes = plt.subplots(2, 2, figsize=(11.2, 8.2))
     ax_cn, ax_spec, ax_li_dist, ax_mn_dist = axes.ravel()
 
-    # (a) First-shell Coordination Number bar chart
     pnames = list(pairs.keys())
     cn_vals = [pairs[p]["cn_mean"] for p in pnames]
     cutoffs = [pairs[p]["cutoff_A"] for p in pnames]
@@ -263,7 +340,6 @@ def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) ->
     ax_cn.set_title(f"(a) Mean First-Shell Coordination Numbers (n_frames={n_frames})")
     ax_cn.grid(True, axis="y", ls="--", alpha=0.3)
 
-    # (b) Solvation Speciation stacked bar chart (SSIP / CIP / AGG)
     if speciation:
         centers = list(speciation.keys())
         xc = np.arange(len(centers))
@@ -289,7 +365,6 @@ def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) ->
     ax_spec.set_title("(b) Solvation Shell Speciation (SSIP / CIP / AGG)")
     ax_spec.grid(True, axis="y", ls="--", alpha=0.3)
 
-    # (c) Per-ion CN distribution for Li
     if "Li-O" in pairs and "cn_per_ion_mean" in pairs["Li-O"]:
         li_o = np.round(pairs["Li-O"]["cn_per_ion_mean"]).astype(int)
         li_f = np.round(pairs["Li-F"]["cn_per_ion_mean"]).astype(int) if "Li-F" in pairs else np.zeros_like(li_o)
@@ -304,7 +379,6 @@ def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) ->
     else:
         ax_li_dist.axis("off")
 
-    # (d) Per-ion CN bar chart for Mn + multi-frame note
     if "Mn-O" in pairs and "cn_per_ion_mean" in pairs["Mn-O"]:
         mn_o = pairs["Mn-O"]["cn_per_ion_mean"]
         mn_f = pairs["Mn-F"]["cn_per_ion_mean"] if "Mn-F" in pairs else np.zeros_like(mn_o)
@@ -333,56 +407,82 @@ def _plot_static_solvation_summary(res_data: Dict[str, object], outpath: str) ->
     return outpath
 
 
+def _format_tau_legend(pname: str, fit: Dict[str, object]) -> str:
+    status = fit.get("status", "")
+    tau_m = fit.get("tau_mean_ps", float("nan"))
+    c_end = fit.get("c_end", float("nan"))
+    t_lb = fit.get("tau_lower_bound_ps", float("nan"))
+    if status == "fitted" and np.isfinite(tau_m):
+        return f"{pname} (⟨τ⟩={tau_m:.1f} ps)"
+    if status == "locked" and np.isfinite(t_lb):
+        return f"{pname} (>{t_lb:.0f} ps, C={c_end:.2f})"
+    if status == "slow_decay" and np.isfinite(c_end):
+        return f"{pname} (slow, C={c_end:.2f})"
+    return pname
+
+
 def plot_residence_and_solvation(res_data: Dict[str, object], outpath: str) -> Optional[str]:
     if not res_data.get("available") or not res_data.get("pairs"):
         return None
 
-    # Switch to rich static summary chart when fewer than 4 frames are available
-    if int(res_data.get("n_frames", 0)) < 4:
+    n_frames = int(res_data.get("n_frames", 0))
+    if n_frames < 4:
         return _plot_static_solvation_summary(res_data, outpath)
 
     pairs = res_data["pairs"]
     speciation = res_data.get("speciation", {})
-    use_marker = "o" if int(res_data.get("n_frames", 0)) <= 30 else None
+    use_marker = "o" if n_frames <= 30 else None
+    smooth_win = max(5, min(31, (n_frames // 25) | 1)) if n_frames >= 40 else 1
 
-    fig, axes = plt.subplots(2, 2, figsize=(11.2, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(11.4, 8.4))
     ax_ci, ax_cc, ax_cn, ax_spec = axes.ravel()
 
     for pname, pdata in pairs.items():
         c = PAIR_COLORS.get(pname, "#1F77B4")
         t_arr = pdata["times_ps"]
-        ax_cn.plot(t_arr, pdata["cn_t"], color=c, marker=use_marker, ms=3.5,
-                   label=f"{pname} (avg {pdata['cn_mean']:.2f})")
+        cn_t = pdata["cn_t"]
+        if smooth_win > 1:
+            ax_cn.plot(t_arr, cn_t, color=c, alpha=0.22, lw=0.8)
+            ax_cn.plot(t_arr, _rolling_mean(cn_t, smooth_win), color=c, lw=1.9,
+                       label=f"{pname} ({pdata['cn_mean']:.2f}±{pdata['cn_std']:.2f})")
+        else:
+            ax_cn.plot(t_arr, cn_t, color=c, marker=use_marker, ms=3.5,
+                       label=f"{pname} (avg {pdata['cn_mean']:.2f})")
 
         if len(pdata["C_intermittent"]) > 1:
             lags = pdata["lags_ps"]
-            tau_i = pdata["fit_intermittent"]["tau_mean_ps"]
-            lbl_i = f"{pname} (⟨τ⟩={tau_i:.1f} ps)" if np.isfinite(tau_i) else pname
-            ax_ci.plot(lags, pdata["C_intermittent"], color=c, label=lbl_i)
+            fit_i = pdata["fit_intermittent"]
+            ax_ci.plot(lags, pdata["C_intermittent"], color=c, label=_format_tau_legend(pname, fit_i))
+            if fit_i.get("status") == "fitted" and np.isfinite(fit_i.get("tau_kww_ps", float("nan"))):
+                ax_ci.plot(lags, _kww_curve(lags, fit_i["tau_kww_ps"], fit_i["beta_kww"]),
+                           "--", color=c, lw=1.0, alpha=0.65)
 
-            tau_c = pdata["fit_continuous"]["tau_mean_ps"]
-            lbl_c = f"{pname} (⟨τ⟩={tau_c:.1f} ps)" if np.isfinite(tau_c) else pname
-            ax_cc.plot(lags, pdata["C_continuous"], color=c, label=lbl_c)
+            fit_c = pdata["fit_continuous"]
+            ax_cc.plot(lags, pdata["C_continuous"], color=c, label=_format_tau_legend(pname, fit_c))
+            if fit_c.get("status") == "fitted" and np.isfinite(fit_c.get("tau_kww_ps", float("nan"))):
+                ax_cc.plot(lags, _kww_curve(lags, fit_c["tau_kww_ps"], fit_c["beta_kww"]),
+                           "--", color=c, lw=1.0, alpha=0.65)
 
-    ax_ci.set_title("(a) Intermittent Residence Autocorrelation C_I(t)")
+    max_lag_ps = float(res_data.get("max_lag_ps", 0.0))
+    ax_ci.set_title(f"(a) Intermittent Residence C_I(t) (Δt ≤ {max_lag_ps:.0f} ps)")
     ax_ci.set_xlabel("Lag Time Δt (ps)")
     ax_ci.set_ylabel("C_I(t)")
     ax_ci.set_ylim(-0.02, 1.05)
     ax_ci.grid(True, ls="--", alpha=0.3)
-    ax_ci.legend(frameon=False, fontsize=8)
+    ax_ci.legend(frameon=False, fontsize=7.8, loc="best")
 
-    ax_cc.set_title("(b) Continuous Residence Autocorrelation C_C(t)")
+    ax_cc.set_title(f"(b) Continuous Residence C_C(t) (Δt ≤ {max_lag_ps:.0f} ps)")
     ax_cc.set_xlabel("Lag Time Δt (ps)")
     ax_cc.set_ylabel("C_C(t)")
     ax_cc.set_ylim(-0.02, 1.05)
     ax_cc.grid(True, ls="--", alpha=0.3)
-    ax_cc.legend(frameon=False, fontsize=8)
+    ax_cc.legend(frameon=False, fontsize=7.8, loc="best")
 
     ax_cn.set_title("(c) Coordination Number Evolution CN(t)")
     ax_cn.set_xlabel("Time (ps)")
     ax_cn.set_ylabel("Coordination Number")
     ax_cn.grid(True, ls="--", alpha=0.3)
-    ax_cn.legend(frameon=False, fontsize=8)
+    ax_cn.legend(frameon=False, fontsize=7.8, ncol=2)
 
     ax_spec.set_title("(d) Solvation Speciation Along Time (SSIP vs CIP/AGG)")
     ax_spec.set_xlabel("Time (ps)")
@@ -391,12 +491,21 @@ def plot_residence_and_solvation(res_data: Dict[str, object], outpath: str) -> O
     for center, sdata in speciation.items():
         c = SPECIES_COLORS.get(center, "#333333")
         t_s = sdata["times_ps"]
-        ax_spec.plot(t_s, sdata["ssip_frac_t"], "-", color=c, marker=use_marker, ms=3.5, label=f"{center} SSIP (0 F)")
-        ax_spec.plot(t_s, sdata["cip_frac_t"] + sdata["agg_frac_t"], "--", color=c, marker=use_marker, ms=3.5,
-                     alpha=0.8, label=f"{center} CIP+AGG (≥1 F)")
+        ssip_t = sdata["ssip_frac_t"]
+        cip_agg_t = sdata["cip_frac_t"] + sdata["agg_frac_t"]
+        if smooth_win > 1:
+            ax_spec.plot(t_s, ssip_t, "-", color=c, alpha=0.22, lw=0.8)
+            ax_spec.plot(t_s, _rolling_mean(ssip_t, smooth_win), "-", color=c, lw=1.9,
+                         label=f"{center} SSIP ({sdata['ssip_mean']*100:.0f}%)")
+            ax_spec.plot(t_s, cip_agg_t, "--", color=c, alpha=0.22, lw=0.8)
+            ax_spec.plot(t_s, _rolling_mean(cip_agg_t, smooth_win), "--", color=c, lw=1.7,
+                         label=f"{center} CIP+AGG ({(sdata['cip_mean']+sdata['agg_mean'])*100:.0f}%)")
+        else:
+            ax_spec.plot(t_s, ssip_t, "-", color=c, marker=use_marker, ms=3.5, label=f"{center} SSIP (0 F)")
+            ax_spec.plot(t_s, cip_agg_t, "--", color=c, marker=use_marker, ms=3.5, alpha=0.8, label=f"{center} CIP+AGG (≥1 F)")
     ax_spec.grid(True, ls="--", alpha=0.3)
     if speciation:
-        ax_spec.legend(frameon=False, fontsize=8)
+        ax_spec.legend(frameon=False, fontsize=7.8, ncol=2)
 
     fig.tight_layout()
     fig.savefig(outpath)
