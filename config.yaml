@@ -10,7 +10,7 @@
 # 1. 路径设置 (相对路径均自动基于 work_dir 解析；写绝对路径则直接使用)
 paths:
   work_dir: "."                        # 任务工作目录 ("." 表示当前目录 $PWD)
-  input_xyz: "packed_dense_22A.xyz"    # 阶段 1 (21步平衡) 输入结构文件
+  input_xyz: "packed_dense_22A.xyz"    # 指定输入结构 (.xyz/.extxyz/.traj); 当 equil=false 时可直接作为 prod/efield 的输入并自动生成 bonds.json
   equil_outdir: "21step_out"           # 阶段 1 输出目录 (final_equilibrated.traj + bonds.json)
   prod_outdir: "prod_nvt_500ps"        # 阶段 2 零场成品 MD 输出目录
   efield_outdir: "efield_1V_500ps"     # 阶段 4 外加电场 NEMD 输出目录
@@ -67,7 +67,7 @@ prod:
 
 # 6. 阶段 4: 外加电场 NEMD 参数 (run_efield_md.py)
 efield:
-  input_from: "equil"                  # "equil"=从21步平衡末帧出发 | "prod"=从成品末帧出发 | 或填具体结构文件路径
+  input_from: "auto"                   # "auto"(默认: equil=true 读 equil_outdir, equil=false 直接读 paths.input_xyz 并自动生成 bonds.json) | "equil" | "prod" | 或填具体 .xyz 路径
   voltage_V: 1.0                       # 盒子轴向电势差 (V), 自动换算 E = V / L_axis
   efield_V_per_A: null                 # 直接指定场强 (V/Å); 若非 null 则覆盖 voltage_V
   axis: "-z"                           # 电场方向: -z(自上而下) | +z | -x | +x | -y | +y

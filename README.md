@@ -8,9 +8,11 @@
 # 1. 进入你的体系目录，复制全局配置文件
 cp /home03/alywin/CMC_XYZ_build/MD_ANA-main/config.yaml ./my_case.yaml
 
-# 2. 按需修改 my_case.yaml（通常只需改 input_xyz、gpu 和 stages 开关）
+# 2. 按需修改 my_case.yaml（通常只需改 work_dir、input_xyz、gpu 和 stages 开关）
 #    - 默认: equil=true, prod=true, analyze_prod=true, efield=false
-#    - 若要加跑外加电场 MD，将 stages.efield 改为 true（默认 1.0 V, -z 方向, 方案 A 自动电中性）
+#    - 若已有平衡结构（如 final_equilibrated.xyz），直接填 paths.work_dir 与 paths.input_xyz，
+#      将 stages.equil 设为 false、stages.efield 设为 true 即可，bonds.json 会自动识别生成，
+#      MD 结束后自动保存末帧快照（final_prod.xyz / final_efield.xyz）
 
 # 3. 一键启动全流程（自动后台运行并写日志）
 bash /home03/alywin/CMC_XYZ_build/MD_ANA-main/run_equil21_fast.sh my_case.yaml
@@ -142,9 +144,9 @@ python diagnose_dir.py /path/to/21step_out --out diagnostic_feedback.txt
 | `--msd-windows` | `5` | 滑动窗口有效扩散系数 $D(t)$ 的窗口数 |
 
 
-### 7. 外加恒定电场非平衡分子动力学（`run_efield_md.py`）的物理方案
+### 7. 外加恒定电场非平衡分子动力学（`run_efield_md.py`）的物理与高效实现方案
 
-在机器学习势（MACE + GPUD3）框架下施加外电场（NEMD），核心封装在 `run_efield_md.py` 的 `ElectricFieldCalculator` 中，物理设计如下：
+在机器学习势（MACE + GPUD3）框架下施加外电场（NEMD），核心通过零开销 ASE 约束 **`ElectricFieldBias`** 实现（取代外层 Calculator 包装），兼顾物理严谨性与接近零场 MD 的计算速度：
 
 1. **电场强度与方向定义**
    - 支持通过模拟盒轴向电势差 `--voltage-V`（默认 `1.0 V`，自动按 $E = V / L_{\text{axis}}$ 换算为 V/Å；如 $L_z \approx 26.24\text{ Å}$ 时 $|E| \approx 0.0381\text{ V/Å} = 3.81\text{ MV/cm}$）或直接通过 `--efield`（V/Å）指定匀强场强。
@@ -162,17 +164,22 @@ python diagnose_dir.py /path/to/21step_out --out diagnostic_feedback.txt
    - 第二项为质量加权净外力零化兜底，确保每一步严格满足 $\sum_i \mathbf{F}_i^{\text{ext}} = \mathbf{0}$（即使在浮点误差或方案 B 下也不会引起整个模拟盒质心加速漂移）。
 
 4. **能量项与外力做功处理（周期性边界条件约束）**
-   - **势能项不叠加 $-q_i \mathbf{E}\cdot\mathbf{r}_i$**：在三维周期性边界条件（3D PBC）下，原子坐标 $\mathbf{r}_i$ 跨越盒子边界折叠会产生 $\pm q_i E L$ 的非物理势能跳变，外匀强电场在 3D PBC 环面上本身是非保守外力场。因此 `ElectricFieldCalculator` 保持输出势能 `energy = E_base`（纯 MACE + GPUD3 体系内能，不含虚假边界跳变，可直接用于能量平稳性监测）。
+   - **势能项不叠加 $-q_i \mathbf{E}\cdot\mathbf{r}_i$**：在三维周期性边界条件（3D PBC）下，原子坐标 $\mathbf{r}_i$ 跨越盒子边界折叠会产生 $\pm q_i E L$ 的非物理势能跳变，外匀强电场在 3D PBC 环面上本身是非保守外力场。因此 `ElectricFieldBias` 仅修正受力，保持输出势能 `energy = E_base`（纯 MACE + GPUD3 体系内能，不含虚假边界跳变，可直接用于能量平稳性监测）。
    - **外力做功单独路径积分记录**：每步沿最小镜像解包裹位移 $d\mathbf{r}_i^{\text{mic}}$ 累积外电场做功 $W_{\text{ext}}(t) = \sum \mathbf{F}_i^{\text{ext}} \cdot d\mathbf{r}_i^{\text{mic}}$，记录在 `efield_timeseries.csv` 的 `W_ext_eV` 列中；由此产生的焦耳热由低阻尼 Langevin NVT 控温器（推荐 `--friction 0.002~0.005 /fs`，既能及时散热又不过度阻尼离子漂移）耗散。
 
-5. **快速调用与自动漂移/迁移率分析**
+5. **高效实现细节（与零场 MD 基本等速）**
+   - **零开销 `ElectricFieldBias` 约束**：启动时预计算单位外力矩阵 `f_ext_unit`（`N×3`），每步仅在 `adjust_forces()` 中执行一次原地加法 `forces += f_ext_unit * scale`（约 `3 μs/步`），且爬坡阶段仅更新标量 `scale`，**不调用 `calc.reset()`**，彻底消除重算 GPU 前向传播与外层 `atoms.copy()` 开销。
+   - **低频观察器与 TF32 加速**：观察器按 `gcd(dump_steps, log_steps)` 触发而非每步回调，且 `float32` 默认开启 Ampere/Hopper **TF32**（`--no-tf32` 可关闭）。
+   - **免依赖 `equil_outdir` 与末帧快照**：支持直接传入 `--input /path/to/struct.xyz`（或 `config.yaml` 中设置 `paths.work_dir` + `paths.input_xyz`），若未提供 `bonds.json` 则自动基于共价半径拓扑生成并保存到 `<outdir>/bonds.json`；`run_prod_md.py` 与 `run_efield_md.py` 结束后均自动保存末帧快照 `final_prod.xyz` / `final_efield.xyz`。
+
+6. **快速调用与自动漂移/迁移率分析**
    ```bash
-   # 推荐通过全局 config.yaml 启动（stages.efield: true）
+   # 推荐通过全局 config.yaml 启动（直接指定 work_dir + input_xyz，stages.equil: false, stages.efield: true）
    bash /path/to/MD_ANA-main/run_equil21_fast.sh efield_1V.yaml
 
-   # 或单独运行
+   # 或单独运行（直接传 xyz，自动生成 bonds.json 并在结束时保存 final_efield.xyz）
    python run_efield_md.py \
-     --equil-dir /path/to/21step_out \
+     --input /path/to/final_equilibrated.xyz \
      --outdir efield_1V_500ps \
      --voltage-V 1.0 --axis=-z --ramp-ps 20 \
      --charge-mode neutral --charge-scale 1.0 \

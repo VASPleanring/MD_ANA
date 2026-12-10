@@ -20,6 +20,7 @@ import argparse
 import csv
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -66,7 +67,8 @@ def parse_args(argv=None):
     p.add_argument("--d3-cutoff", type=float, default=15.0, help="GPUD3 截断半径 (Å)")
     p.add_argument("--d3-smooth", type=float, default=2.0, help="GPUD3 平滑宽度 (Å)")
     p.add_argument("--d3-skin", type=float, default=1.0, help="GPUD3 Verlet skin (Å)")
-    p.add_argument("--no-bonds", action="store_true", help="关闭 bonds.json 键守卫")
+    p.add_argument("--no-tf32", action="store_true", help="关闭 Ampere/Ada GPU 的 TF32 矩阵乘加速 (默认开启)")
+    p.add_argument("--no-bonds", action="store_true", help="关闭键守卫 (默认自动读取或按共价半径生成 bonds.json)")
     p.add_argument("--reinit-vel", action="store_true", help="重新按 Maxwell-Boltzmann 分布初始化速度")
     p.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES")
     p.add_argument("--threads", type=int, default=4)
@@ -93,6 +95,10 @@ def main(argv=None) -> int:
         os.environ[k] = str(args.threads)
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import torch
+    if not args.no_tf32 and args.dtype == "float32":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     os.makedirs(args.outdir, exist_ok=True)
     logging.basicConfig(
@@ -122,7 +128,7 @@ def main(argv=None) -> int:
         if os.path.isfile(cand):
             bonds_path = cand
 
-    atoms = read(in_path)
+    atoms = read(in_path, index=-1)
     atoms.set_pbc(True)
     log.info("[prod] 输入结构: %s (%d 原子, cell=%s Å)", in_path, len(atoms), [round(float(x), 3) for x in atoms.cell.lengths()])
 
@@ -139,20 +145,34 @@ def main(argv=None) -> int:
     log.info("[prod] 后端: %s | 系综: %s | T=%.1f K | 时长: %.1f ps | 写帧间隔: %.3f ps",
              kind, args.ensemble, args.temp, args.duration_ps, args.dump_ps)
 
-    # Optional bond guard from equil21_fast.py bonds.json
+    # Bond guard: load existing bonds.json or auto-detect from input structure
     calc = base_calc
-    if bonds_path and not args.no_bonds:
-        with open(bonds_path, encoding="utf-8") as fh:
-            bj = json.load(fh)
-        rows = bj.get("rows", [])
+    if not args.no_bonds:
+        if bonds_path and os.path.isfile(bonds_path):
+            with open(bonds_path, encoding="utf-8") as fh:
+                bj = json.load(fh)
+            rows = bj.get("rows", [])
+            k_val = float(bj.get("k_eV_A2", 10.0))
+            use_hard = bool(bj.get("hard", True))
+            bond_src = bonds_path
+        else:
+            raw_rows, n_skip = accel.detect_bonds(atoms, tolerance=1.25, exclude=None)
+            rows = accel.finalize_bonds(raw_rows, stretch=0.35)
+            k_val = 10.0
+            use_hard = True
+            bond_src = os.path.join(args.outdir, "bonds.json")
+            with open(bond_src, "w", encoding="utf-8") as fh:
+                json.dump({"rows": rows, "k_eV_A2": k_val, "hard": use_hard,
+                           "n_skipped_overlap": n_skip, "source": os.path.abspath(in_path)},
+                          fh, ensure_ascii=False, indent=2)
+            log.info("[prod] 已自动识别共价键并生成 %s (%d 对键, 跳过重叠 %d)", bond_src, len(rows), n_skip)
         if rows:
             mon_ii, mon_jj, mon_rt = accel.bond_arrays(rows, "rt")
             g_ii, g_jj, g_rt = accel.bond_arrays(rows, "rt_soft")
-            k_val = float(bj.get("k_eV_A2", 10.0))
             calc = accel.BondGuard(base_calc, g_ii, g_jj, g_rt, k_val)
-            if bj.get("hard", True):
+            if use_hard:
                 atoms.set_constraint([accel.BondBound(mon_ii, mon_jj, mon_rt)])
-            log.info("[prod] 已加载键守卫 (%d 对共价键, 来源 %s)", len(rows), bonds_path)
+            log.info("[prod] 已加载键守卫 (%d 对共价键, 来源 %s)", len(rows), bond_src)
 
     atoms.calc = calc
     if args.reinit_vel or np.allclose(atoms.get_momenta(), 0.0):
@@ -231,14 +251,30 @@ def main(argv=None) -> int:
             log.info("[prod] k=%d/%d (%.1f%%) | t=%.2f ps | T=%.1f K | ρ=%.4f | E=%.2f eV | frames=%d | %.1f st/s",
                      k, nsteps, 100.0 * k / nsteps, t_ps, T, rho, E - E_b, n_dumped[0], sps)
 
+    obs_interval = max(1, math.gcd(dump_n, log_n))
     _dump_frame(0)
-    dyn.attach(observer, interval=1)
+    dyn.attach(observer, interval=obs_interval)
     try:
         dyn.run(nsteps)
     finally:
         csv_fh.close()
 
-    log.info("[prod] 完成! 轨迹: %s (%d 帧) | 热力学日志: %s", traj_path, n_dumped[0], csv_path)
+    # 写出最后一帧独立快照 .xyz 文件
+    final_xyz_path = os.path.join(args.outdir, "final_prod.xyz")
+    E_f = float(atoms.get_potential_energy())
+    E_bf = float(getattr(atoms.calc, "last_bias_E", 0.0)) if isinstance(atoms.calc, accel.BondGuard) else 0.0
+    T_f = float(atoms.get_temperature())
+    final_snap = atoms.copy()
+    final_snap.set_constraint()
+    final_snap.info = {
+        "t_ps": round(dyn.nsteps * args.dt * 1e-3, 6),
+        "energy": round(E_f - E_bf, 6),
+        "T_K": round(T_f, 3),
+    }
+    write(final_xyz_path, final_snap, format="extxyz")
+
+    log.info("[prod] 完成! 轨迹: %s (%d 帧) | 末帧快照: %s | 热力学日志: %s",
+             traj_path, n_dumped[0], final_xyz_path, csv_path)
     log.info("[prod] 下一步直接运行: python analyze_md.py --traj %s --timeseries %s --outdir %s/analysis",
              traj_path, csv_path, args.outdir)
     return 0

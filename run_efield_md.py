@@ -1,36 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""run_efield_md.py — 外加恒定电场非平衡分子动力学 (NEMD) 脚本 (ASE + FastMACE + GPUD3).
+"""run_efield_md.py — 高性能外加恒定电场非平衡分子动力学 (NEMD) 脚本 (ASE + FastMACE + GPUD3).
 
-用途:
-  参考 run_prod_md.py，从平衡末帧 (final_equilibrated.traj/.xyz 或任意结构文件) 启动
-  外加匀强电场 NVT/NPT 模拟，用于评估电场驱动下 Li+ / Na+ / Mn2+ 的定向迁移、
-  迁移率 μ 及螯合剂对 Mn2+ 的抗电场锁定能力。
-
-核心物理设计:
-  1. 电荷分配 (默认方案 A: --charge-mode neutral):
-     - 阳离子按形式电荷赋电 (默认 Li:+1, Na:+1, Mn:+2, 可通过 --charges 自定义)。
-     - 自动基于共价半径拓扑识别体系中的阴离子与去质子化基团:
-       * 常见游离阴离子: PF6-, BF4-, FSI-, TFSI-, ClO4-, NO3-, CF3SO3-, Cl-, Br-, I-
-       * 聚合物/螯合剂去质子化基团: 羧酸根 -COO-, 膦酸/磷酸根 -PO3^n- / -PO2-
-     - 严格校验体系总电荷 Σq_i = 0 (若存在微小计量偏差，按比例微调阴离子电荷并在日志中显式汇报)。
-     - 支持 --charge-scale (默认 1.0，如设 0.8 近似电子极化屏蔽效应)。
-     - 另支持方案 B (--charge-mode cations_balanced): 仅给阳离子赋电并按质量加权扣除净外力。
-  2. 周期性边界条件 (PBC) 安全的电场施加方式:
-     - 仅施加匀强静电力 F_i^ext = q_i * E (单位: eV/Å)，不向势能叠加会跨周期跳变的 -q_i E·r_i。
-     - 每步对总外力做质量加权零化兜底 (Σ F_i^ext = 0)，杜绝整个盒子质心加速漂移。
-     - 支持通过电势差 --voltage-V (默认 1.0 V，自动换算 E = V / L_axis) 或直接 --efield (V/Å) 指定场强。
-     - 默认电场方向 --axis -z (自上而下，正离子沿 -z 方向迁移)；支持 --ramp-ps 线性爬坡加载。
-  3. 输出完全兼容 analyze_md.py:
-     - efield_traj.extxyz    多帧轨迹 (含 t_ps, energy, T_K, E_x, E_y, E_z)
-     - efield_timeseries.csv 热力学 + 电场强度 + 外力做功 + 实时物种 z 漂移日志
-     - efield_meta.json      电场与电荷分配元数据 (analyze_md.py 自动识别并绘制漂移/迁移率图)
+核心设计与性能优化:
+  1. 零开销电场施加 (ElectricFieldBias 约束):
+     - 预计算单位缩放下的净零外力矩阵 F_ext_unit = q_i E - (m_i/M) Σ q_j E (eV/Å)。
+     - 以轻量 ASE Constraint 形式在 adjust_forces 中原地叠加 forces += F_ext_unit * scale，
+       不额外包装 Calculator、绝不触发 reset() 缓存失效，每步严格仅 1 次 GPU 前向，
+       与零场 run_prod_md.py 保持同等计算速度（默认在 Ampere/Ada GPU 开启 TF32）。
+  2. 电荷分配 (默认方案 A: --charge-mode neutral):
+     - 阳离子赋形式电荷 (默认 Li:+1, Na:+1, Mn:+2)，自动基于共价拓扑识别阴离子
+       (PF6-/BF4-/FSI-/TFSI-/-COO-/-POx-/-SOx-)，质量加权分配保证严格电中性 Σq_i = 0。
+     - 支持 --charge-scale (默认 1.0，可设 0.8 近似电子极化屏蔽)。
+  3. 自动键守卫与末帧快照:
+     - 直接传入任意 .xyz/.traj 输入结构即可，若未提供 bonds.json 会自动基于共价半径生成并保存至 <outdir>/bonds.json。
+     - 模拟结束后自动保存最后一帧快照 <outdir>/final_efield.xyz。
 
 示例:
   python run_efield_md.py \
-    --equil-dir /home03/alywin/CMC_XYZ_build/21step_fast_base_ADD01/21step_out \
+    --input /path/to/final_equilibrated.xyz \
     --outdir efield_1V_500ps \
-    --voltage-V 1.0 --axis -z --charge-mode neutral --charge-scale 1.0 \
+    --voltage-V 1.0 --axis=-z --ramp-ps 20 \
+    --charge-mode neutral --charge-scale 1.0 \
     --temp 298 --duration-ps 500 --dump-ps 0.5 --gpu 0
 """
 from __future__ import annotations
@@ -40,6 +31,7 @@ from collections import Counter, defaultdict
 import csv
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -63,7 +55,6 @@ _METAL_ELEMENTS = frozenset({
     "Al", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
 })
 
-# 常见游离阴离子分子式 -> 形式电荷
 _KNOWN_ANION_FORMULAS: Dict[str, float] = {
     "F6P1": -1.0,         # PF6-
     "B1F4": -1.0,         # BF4-
@@ -131,7 +122,6 @@ def compute_efield_vector(
 
 
 def _mic_distance_matrix(pos: np.ndarray, cell: np.ndarray, pbc: Sequence[bool]) -> np.ndarray:
-    """计算周期性最小镜像距离矩阵 (N, N)。"""
     diff = pos[:, None, :] - pos[None, :, :]
     pbc_arr = np.asarray(pbc, dtype=bool)
     if np.any(pbc_arr):
@@ -151,7 +141,6 @@ def _build_nonmetal_topology(
     pbc: Sequence[bool] = (True, True, True),
     tol: float = 1.22,
 ) -> Tuple[Dict[int, List[int]], Dict[int, List[int]], Dict[int, str]]:
-    """构建非金属共价成键图与分子连通分量。"""
     n = len(symbols)
     non_metal = [i for i in range(n) if symbols[i] not in _METAL_ELEMENTS]
     adj: Dict[int, List[int]] = defaultdict(list)
@@ -204,13 +193,7 @@ def assign_charges_from_topology(
     charge_mode: str = "neutral",
     charge_scale: float = 1.0,
 ) -> Tuple[np.ndarray, Dict[str, object]]:
-    """为体系分配原子电荷，返回 (charges[N], summary_dict)。
-
-    charge_mode:
-      - 'neutral' (方案 A，默认): 阳离子赋正电荷 + 自动识别阴离子 (PF6-, -COO-, -PO3- 等)
-        赋负电荷，严格满足 Σq_i = 0。阴离子内部按质量加权分配电荷以避免施加虚假内应力。
-      - 'cations_balanced' (方案 B): 仅阳离子赋正电荷，外力计算时按质量加权扣除净外力。
-    """
+    """为体系分配原子电荷，返回 (charges[N], summary_dict)。"""
     n = len(symbols)
     masses_arr = np.asarray(masses, dtype=np.float64)
     cat_map = dict(cation_charges or {"Li": 1.0, "Na": 1.0, "Mn": 2.0})
@@ -244,13 +227,10 @@ def assign_charges_from_topology(
 
         for mid, atom_ids in mol_atoms.items():
             formula = mol_formulas[mid]
-            # 1) 已知游离阴离子分子 (如 PF6-, BF4-, FSI-, TFSI- 等)
             if formula in _KNOWN_ANION_FORMULAS:
                 _add_group_charge(atom_ids, _KNOWN_ANION_FORMULAS[formula], f"anion:{formula}")
                 continue
 
-            # 2) 大分子/螯合剂中的去质子化阴离子官能团
-            # 2a) 羧酸根 -COO-: C 连有恰好 2 个端基 O (均只连此 C，无 H)
             for idx in atom_ids:
                 if symbols[idx] == "C":
                     nbrs = adj[idx]
@@ -259,17 +239,12 @@ def assign_charges_from_topology(
                         term_o = [j for j in o_nbrs if len(adj[j]) == 1]
                         if len(term_o) == 2:
                             _add_group_charge([idx] + term_o, -1.0, "group:COO-")
-
-                # 2b) 膦酸/磷酸根 -PO3^n- / -PO2-: P 连有 k 个端基 O (只连此 P，无 H/C)
-                #     其中 1 个为 P=O 双键氧，其余 (k - 1) 个为带负电的 -O-
                 elif symbols[idx] == "P":
                     nbrs = adj[idx]
                     term_o = [j for j in nbrs if symbols[j] == "O" and len(adj[j]) == 1]
                     n_neg = len(term_o) - 1
                     if n_neg > 0:
                         _add_group_charge([idx] + term_o, -float(n_neg), "group:POx-")
-
-                # 2c) 磺酸根 -SO3-: S 连有 3 个端基 O (无 H/C)
                 elif symbols[idx] == "S":
                     nbrs = adj[idx]
                     term_o = [j for j in nbrs if symbols[j] == "O" and len(adj[j]) == 1]
@@ -281,21 +256,19 @@ def assign_charges_from_topology(
         if q_cat_total > 0.0:
             if q_an_sum < -1e-6:
                 rescale_factor = q_cat_total / (-q_an_sum)
-                q_anion_scaled = q_anion_raw * rescale_factor
-                q_raw += q_anion_scaled
+                q_raw += q_anion_raw * rescale_factor
                 if abs(rescale_factor - 1.0) > 1e-3:
                     fallback_note = (
                         f"自动识别阴离子形式总电荷 {q_an_sum:.2f} e 与阳离子总电荷 +{q_cat_total:.2f} e "
                         f"存在差异，已按系数 {rescale_factor:.4f} 等比例归一化以严格保持电中性。"
                     )
             else:
-                # 兜底: 未识别出阴离子基团时，将 -Q_cat 按质量加权均摊到所有非阳离子原子
                 non_cat = np.where(~cation_mask)[0]
                 if len(non_cat) > 0:
                     w = masses_arr[non_cat] / np.sum(masses_arr[non_cat])
                     q_raw[non_cat] -= q_cat_total * w
                     fallback_note = "未检测到已知阴离子或 -COO-/-POx- 基团，已将中和负电荷按质量均摊到非阳离子背景原子。"
-        # 消除浮点舍入误差
+
         residual = float(np.sum(q_raw))
         if abs(residual) > 1e-12:
             non_cat = np.where(~cation_mask)[0]
@@ -328,11 +301,7 @@ def compute_external_efield_forces(
     masses: np.ndarray,
     efield_vec_V_per_A: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """计算 PBC 安全的电场外力 F_i = q_i * E - (m_i / M_tot) * Σ(q_j * E)。
-
-    返回 (F_ext[N, 3] in eV/Å, F_net_raw[3] in eV/Å)。
-    说明: 1 e * 1 V/Å = 1 eV/Å (精确等价，无需额外换算因子)。
-    """
+    """计算 PBC 安全的电场外力 F_i = q_i * E - (m_i / M_tot) * Σ(q_j * E) (eV/Å)。"""
     q = np.asarray(charges, dtype=np.float64)
     m = np.asarray(masses, dtype=np.float64)
     E = np.asarray(efield_vec_V_per_A, dtype=np.float64).reshape(1, 3)
@@ -347,82 +316,62 @@ def compute_external_efield_forces(
 
 
 # ============================================================================
-# 2. ASE 计算器封装与 NEMD 主流程
+# 2. 零开销 ASE 电场力约束 (不包装 Calculator、不破坏力缓存)
 # ============================================================================
-def _make_efield_calculator_class():
-    from ase.calculators.calculator import Calculator, all_changes
+def _make_efield_constraint_class():
+    try:
+        from ase.constraints.constraint import FixConstraint as _Base
+    except Exception:  # noqa: BLE001
+        _Base = object
 
-    class ElectricFieldCalculator(Calculator):
-        """在任意基础计算器 (如 FastMACE / BondGuard) 之上叠加 PBC 安全的匀强电场力。
+    class ElectricFieldBias(_Base):
+        """零开销匀强静电力约束: 直接在 atoms.get_forces() 中原地叠加 F_ext_unit * scale。
 
-        - 不修改势能 E_model (避免 -q E·r 在周期边界处产生跳变);
-        - 仅向 forces 叠加净力严格为零的静电力 F_ext = q_i E - (m_i/M) Σ q_j E;
-        - 支持时间线性爬坡 (set_scale)。
+        优势:
+          - 无需在 FastMACE/BondGuard 之外再套一层 Calculator (消除额外 atoms.copy() 与属性转发);
+          - 线性爬坡时只更新标量 self.scale，不调用 calc.reset()，彻底避免重复 GPU 前向计算;
+          - 不修改势能 (保持纯 MACE+GPUD3 内能，避免 3D PBC 势能跳变)。
         """
 
-        def __init__(self, base_calc, charges: np.ndarray, efield_vec_V_per_A: np.ndarray):
-            super().__init__()
-            self.base = base_calc
-            self.charges = np.asarray(charges, dtype=np.float64)
-            self.efield_target = np.asarray(efield_vec_V_per_A, dtype=np.float64)
-            self.scale = 1.0
-            props = ["energy", "free_energy", "forces"]
-            base_props = getattr(base_calc, "implemented_properties", None) or []
-            if "stress" in base_props:
-                props.append("stress")
-            self.implemented_properties = props
-            self.last_bias_E = 0.0
-            self.last_model_E = 0.0
-            self.last_efield_vec = self.efield_target.copy()
-            self.last_f_ext = np.zeros((len(self.charges), 3), dtype=np.float64)
+        def __init__(self, f_ext_unit: np.ndarray, scale: float = 1.0):
+            self.f_ext_unit = np.ascontiguousarray(f_ext_unit, dtype=np.float64)
+            self.scale = float(scale)
 
-        def set_scale(self, scale: float):
-            new_s = float(np.clip(scale, 0.0, 1.0))
-            if abs(new_s - self.scale) > 1e-12:
-                self.scale = new_s
-                self.reset()
+        def adjust_positions(self, atoms, newpositions):
+            return None
 
-        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-            super().calculate(atoms, properties, system_changes)
-            e_base = float(self.base.get_potential_energy(atoms))
-            f_base = np.array(self.base.get_forces(atoms), dtype=np.float64)
-            e_bias = float(getattr(self.base, "last_bias_E", 0.0))
-            self.last_bias_E = e_bias
-            self.last_model_E = e_base - e_bias
+        def adjust_momenta(self, atoms, momenta):
+            return None
 
-            e_cur = self.efield_target * self.scale
-            self.last_efield_vec = e_cur
-            f_ext, _ = compute_external_efield_forces(self.charges, atoms.get_masses(), e_cur)
-            self.last_f_ext = f_ext
+        def adjust_forces(self, atoms, forces):
+            if self.scale != 0.0:
+                forces += self.f_ext_unit * self.scale
 
-            res = {
-                "energy": e_base,
-                "free_energy": e_base,
-                "forces": f_base + f_ext,
-            }
-            if "stress" in self.implemented_properties and "stress" in properties:
-                res["stress"] = np.array(self.base.get_stress(atoms), dtype=np.float64)
-            self.results = res
+        def get_removed_dof(self, atoms):
+            return 0
 
-    return ElectricFieldCalculator
+        def todict(self):
+            return {"name": "ElectricFieldBias", "kwargs": {"scale": self.scale}}
+
+    return ElectricFieldBias
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        description="外加恒定电场非平衡分子动力学脚本 (ASE + FastMACE + GPUD3)",
+        description="高性能外加恒定电场非平衡分子动力学脚本 (ASE + FastMACE + GPUD3)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     # 输入/输出
-    p.add_argument("--equil-dir", default=None, help="equil21_fast.py 输出目录 (自动读取 final_equilibrated.traj 与 bonds.json)")
-    p.add_argument("--input", default=None, help="手动指定初始结构 (.traj/.xyz/.extxyz), 覆盖 --equil-dir")
-    p.add_argument("--bonds-json", default=None, help="手动指定 bonds.json (可选, 默认从 --equil-dir 读取)")
+    p.add_argument("--equil-dir", default=None, help="equil21_fast.py 输出目录 (可选; 自动读取 final_equilibrated.traj/.xyz 与 bonds.json)")
+    p.add_argument("--input", default=None, help="指定初始结构文件 (.xyz/.extxyz/.traj); 若未提供 bonds.json 会自动生成")
+    p.add_argument("--bonds-json", default=None, help="手动指定 bonds.json (可选; 留空时优先读 --equil-dir，否则自动按共价半径生成)")
     p.add_argument("--outdir", default="efield_out", help="输出目录")
 
     # 电场与电荷参数
     p.add_argument("--voltage-V", type=float, default=1.0, help="施加在模拟盒轴向上的电势差 (V), 自动换算 E = V / L_axis")
     p.add_argument("--efield", type=float, default=None, help="直接指定匀强电场强度 (V/Å); 若指定则覆盖 --voltage-V")
     p.add_argument("--axis", default="-z", choices=["-z", "+z", "-x", "+x", "-y", "+y"], help="电场方向 (默认 -z 自上而下)")
-    p.add_argument("--ramp-ps", type=float, default=0.0, help="电场从 0 线性爬坡到目标场强的时长 (ps, 0 表示阶跃加载)")
+    p.add_argument("--ramp-ps", type=float, default=20.0, help="电场从 0 线性爬坡到目标场强的时长 (ps, 0 表示阶跃加载)")
     p.add_argument("--charge-mode", default="neutral", choices=["neutral", "cations_balanced"],
                    help="电荷分配方案: neutral=阳离子+阴离子自动电中性(推荐); cations_balanced=仅阳离子赋电+质量加权净力零化")
     p.add_argument("--charges", default="Li:1,Na:1,Mn:2", help="阳离子形式电荷 (逗号分隔, 如 'Li:1,Na:1,Mn:2')")
@@ -436,11 +385,11 @@ def parse_args(argv=None):
     p.add_argument("--dt", type=float, default=1.0, help="积分步长 (fs)")
     p.add_argument("--dump-ps", type=float, default=0.5, help="轨迹写出间隔 (ps)")
     p.add_argument("--log-interval", type=int, default=200, help="热力学与漂移日志写出间隔 (步)")
-    p.add_argument("--friction", type=float, default=0.002, help="Langevin 摩擦系数 (1/fs; 电场 MD 推荐 0.001~0.005 以免过阻尼)")
+    p.add_argument("--friction", type=float, default=0.002, help="Langevin 摩擦系数 (1/fs; 电场 MD 推荐 0.001~0.005)")
     p.add_argument("--taut-fs", type=float, default=100.0, help="NPT 温度耦合时间 (fs)")
     p.add_argument("--taup-fs", type=float, default=1000.0, help="NPT 压力耦合时间 (fs)")
 
-    # 模型与计算器参数 (与 run_prod_md.py 保持一致)
+    # 模型与加速参数
     p.add_argument("--model", default=DEFAULT_MODEL, help="MACE 模型路径")
     p.add_argument("--head", default="omat_pbe", help="MACE 线性头 (none 表示无头)")
     p.add_argument("--dtype", default="float32", choices=["float32", "float64"])
@@ -450,11 +399,13 @@ def parse_args(argv=None):
     p.add_argument("--d3-cutoff", type=float, default=15.0)
     p.add_argument("--d3-smooth", type=float, default=2.0)
     p.add_argument("--d3-skin", type=float, default=1.0)
-    p.add_argument("--no-bonds", action="store_true", help="关闭 bonds.json 键守卫")
+    p.add_argument("--no-tf32", action="store_true", help="关闭 Ampere/Ada GPU 的 TF32 矩阵乘加速 (默认开启)")
+    p.add_argument("--no-bonds", action="store_true", help="关闭键守卫 (默认自动读取或基于共价半径生成 bonds.json)")
     p.add_argument("--reinit-vel", action="store_true", help="重新按 Maxwell-Boltzmann 分布初始化速度")
     p.add_argument("--gpu", default="0", help="CUDA_VISIBLE_DEVICES")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--seed", type=int, default=1234)
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     fixed_argv = []
     i = 0
@@ -471,7 +422,6 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
 
-    # Preload CUDA cuBLAS shared libraries (same as run_prod_md.py)
     import ctypes
     import site
     for _sp in site.getsitepackages():
@@ -491,6 +441,11 @@ def main(argv=None) -> int:
         os.environ[k] = str(args.threads)
     os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    import torch
+    if not args.no_tf32 and args.dtype == "float32":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     from ase import units
     from ase.io import read, write
@@ -512,7 +467,7 @@ def main(argv=None) -> int:
         ],
     )
 
-    # 1. 定位输入结构与 bonds.json
+    # 1. 定位输入结构
     in_path = args.input
     if not in_path and args.equil_dir:
         for cand in ("final_equilibrated.traj", "final_equilibrated.xyz", "prod_traj.extxyz"):
@@ -521,20 +476,14 @@ def main(argv=None) -> int:
                 in_path = p
                 break
     if not in_path or not os.path.isfile(in_path):
-        raise SystemExit("未找到输入结构，请通过 --equil-dir 或 --input 指定。")
-
-    bonds_path = args.bonds_json
-    if not bonds_path and args.equil_dir and not args.no_bonds:
-        cand = os.path.join(args.equil_dir, "bonds.json")
-        if os.path.isfile(cand):
-            bonds_path = cand
+        raise SystemExit("未找到输入结构，请通过 --input 或 --equil-dir 指定。")
 
     atoms = read(in_path, index=-1)
     atoms.set_pbc(True)
     cell_lengths = [round(float(x), 3) for x in atoms.cell.lengths()]
     log.info("[efield] 输入结构: %s (%d 原子, cell=%s Å)", in_path, len(atoms), cell_lengths)
 
-    # 2. 计算电场矢量与原子电荷
+    # 2. 计算电场矢量、原子电荷与预计算净零外力矩阵
     e_vec, e_mag, v_eff, l_axis = compute_efield_vector(
         atoms.cell.array, axis=args.axis, voltage_V=args.voltage_V, efield_V_per_A=args.efield
     )
@@ -550,10 +499,11 @@ def main(argv=None) -> int:
         charge_scale=args.charge_scale,
     )
     atoms.set_initial_charges(charges)
+    f_ext_unit, _ = compute_external_efield_forces(charges, atoms.get_masses(), e_vec)
 
     log.info(
-        "[efield] 电场设置: 方向=%s | 有效电势差=%.4f V (L=%.3f Å) | 场强 |E|=%.5f V/Å (%.2f MV/cm) | 爬坡=%.1f ps",
-        args.axis, v_eff, l_axis, e_mag, e_mag * 100.0, args.ramp_ps,
+        "[efield] 电场设置: 方向=%s | 有效电势差=%.4f V (L=%.3f Å) | 场强 |E|=%.5f V/Å (%.2f MV/cm) | 爬坡=%.1f ps | TF32=%s",
+        args.axis, v_eff, l_axis, e_mag, e_mag * 100.0, args.ramp_ps, "开" if (not args.no_tf32 and args.dtype == "float32") else "关",
     )
     log.info(
         "[efield] 电荷分配: 模式=%s | 缩放=%.2f | 阳离子=%s (有效总电荷 %+.3f e) | 阴离子有效总电荷 %+.3f e | 净电荷=%+.2e e",
@@ -567,7 +517,7 @@ def main(argv=None) -> int:
     if q_summary["note"]:
         log.warning("[efield] 电荷分配提示: %s", q_summary["note"])
 
-    # 3. 加载 MACE + GPUD3 基础计算器，并叠加 BondGuard + ElectricFieldCalculator
+    # 3. 加载 MACE + GPUD3 基础计算器
     head = None if (args.head is None or str(args.head).lower() in ("none", "")) else args.head
     d3_conf = None
     h_low = (head or "").lower()
@@ -579,25 +529,49 @@ def main(argv=None) -> int:
     base_calc, kind = accel.load_base_calculator(
         args.engine, args.model, head, args.dtype, args.skin, d3_conf=d3_conf, device="cuda"
     )
-    inner_calc = base_calc
-    if bonds_path and not args.no_bonds:
-        with open(bonds_path, encoding="utf-8") as fh:
-            bj = json.load(fh)
-        rows = bj.get("rows", [])
+
+    # 4. 加载或自动生成 bonds.json (不再强制依赖 --equil-dir)
+    calc = base_calc
+    constraints = []
+    if not args.no_bonds:
+        bonds_path = args.bonds_json
+        if not bonds_path and args.equil_dir:
+            cand = os.path.join(args.equil_dir, "bonds.json")
+            if os.path.isfile(cand):
+                bonds_path = cand
+        if bonds_path and os.path.isfile(bonds_path):
+            with open(bonds_path, encoding="utf-8") as fh:
+                bj = json.load(fh)
+            rows = bj.get("rows", [])
+            k_val = float(bj.get("k_eV_A2", 10.0))
+            use_hard = bool(bj.get("hard", True))
+            bond_src = bonds_path
+        else:
+            raw_rows, n_skip = accel.detect_bonds(atoms, tolerance=1.25, exclude=None)
+            rows = accel.finalize_bonds(raw_rows, stretch=0.35)
+            k_val = 10.0
+            use_hard = True
+            bond_src = os.path.join(args.outdir, "bonds.json")
+            with open(bond_src, "w", encoding="utf-8") as fh:
+                json.dump({"rows": rows, "k_eV_A2": k_val, "hard": use_hard,
+                           "n_skipped_overlap": n_skip, "source": os.path.abspath(in_path)},
+                          fh, ensure_ascii=False, indent=2)
+            log.info("[efield] 已自动识别共价键并生成 %s (%d 对键, 跳过重叠 %d)", bond_src, len(rows), n_skip)
+
         if rows:
             mon_ii, mon_jj, mon_rt = accel.bond_arrays(rows, "rt")
             g_ii, g_jj, g_rt = accel.bond_arrays(rows, "rt_soft")
-            k_val = float(bj.get("k_eV_A2", 10.0))
-            inner_calc = accel.BondGuard(base_calc, g_ii, g_jj, g_rt, k_val)
-            if bj.get("hard", True):
-                atoms.set_constraint([accel.BondBound(mon_ii, mon_jj, mon_rt)])
-            log.info("[efield] 已加载键守卫 (%d 对共价键, 来源 %s)", len(rows), bonds_path)
+            calc = accel.BondGuard(base_calc, g_ii, g_jj, g_rt, k_val)
+            if use_hard:
+                constraints.append(accel.BondBound(mon_ii, mon_jj, mon_rt))
+            log.info("[efield] 已加载键守卫 (%d 对共价键, 来源 %s)", len(rows), bond_src)
 
-    ElectricFieldCalculator = _make_efield_calculator_class()
-    ef_calc = ElectricFieldCalculator(inner_calc, charges=charges, efield_vec_V_per_A=e_vec)
-    if args.ramp_ps > 0.0:
-        ef_calc.set_scale(0.0)
-    atoms.calc = ef_calc
+    # 5. 挂载零开销电场约束 (直接叠加在 forces 上，不破坏 Calculator 缓存)
+    ElectricFieldBias = _make_efield_constraint_class()
+    ef_bias = ElectricFieldBias(f_ext_unit=f_ext_unit, scale=(0.0 if args.ramp_ps > 0.0 else 1.0))
+    constraints.append(ef_bias)
+    atoms.set_constraint(constraints)
+    atoms.calc = calc
 
     if args.reinit_vel or np.allclose(atoms.get_momenta(), 0.0):
         MaxwellBoltzmannDistribution(atoms, temperature_K=args.temp, rng=np.random.default_rng(args.seed))
@@ -625,14 +599,19 @@ def main(argv=None) -> int:
     nsteps = max(1, int(round(args.duration_ps * 1000.0 / args.dt)))
     dump_n = max(1, int(round(args.dump_ps * 1000.0 / args.dt)))
     log_n = max(1, int(args.log_interval))
+    # 降低 observer 回调频率 (避免每步 500,000 次 Python 回调与求逆开销)
+    obs_interval = math.gcd(dump_n, log_n)
+    if args.ramp_ps > 0.0:
+        obs_interval = math.gcd(obs_interval, 20)
+    obs_interval = max(1, min(obs_interval, 200))
 
     traj_path = os.path.join(args.outdir, "efield_traj.extxyz")
+    final_xyz_path = os.path.join(args.outdir, "final_efield.xyz")
     csv_path = os.path.join(args.outdir, "efield_timeseries.csv")
     meta_path = os.path.join(args.outdir, "efield_meta.json")
     if os.path.exists(traj_path):
         os.remove(traj_path)
 
-    # 保存电场与电荷元数据，供 analyze_md.py 自动读取
     meta_payload = {
         "input_structure": os.path.abspath(in_path),
         "axis": args.axis,
@@ -655,7 +634,6 @@ def main(argv=None) -> int:
     with open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(meta_payload, fh, ensure_ascii=False, indent=2)
 
-    # 追踪在线展开位移 (用于实时监控漂移与外力做功)
     syms = np.array(atoms.get_chemical_symbols())
     masses_arr = atoms.get_masses()
     m_tot = float(np.sum(masses_arr))
@@ -677,8 +655,8 @@ def main(argv=None) -> int:
         frac -= np.round(frac)
         dpos_mic = frac @ cell
         unwrapped = unwrapped + dpos_mic
-        # 外力做功增量 dW = Σ F_ext · dr
-        w_ext_cum[0] += float(np.sum(ef_calc.last_f_ext * dpos_mic))
+        if ef_bias.scale > 0.0:
+            w_ext_cum[0] += float(np.sum((f_ext_unit * ef_bias.scale) * dpos_mic))
         prev_pos = cur_pos.copy()
 
     ts_cols = [
@@ -693,12 +671,12 @@ def main(argv=None) -> int:
     t_wall0 = time.time()
     n_dumped = [0]
 
-    def _dump_frame(k: int):
+    def _make_clean_snap(k: int):
         t_ps = k * args.dt * 1e-3
         E = float(atoms.get_potential_energy())
-        E_b = float(ef_calc.last_bias_E)
+        E_b = float(getattr(atoms.calc, "last_bias_E", 0.0)) if isinstance(atoms.calc, accel.BondGuard) else 0.0
         T = float(atoms.get_temperature())
-        e_cur = ef_calc.last_efield_vec
+        e_cur = e_vec * ef_bias.scale
         snap = atoms.copy()
         snap.set_constraint()
         snap.info = {
@@ -709,6 +687,10 @@ def main(argv=None) -> int:
             "E_y": round(float(e_cur[1]), 6),
             "E_z": round(float(e_cur[2]), 6),
         }
+        return snap, E, E_b, T
+
+    def _dump_frame(k: int):
+        snap, _, _, _ = _make_clean_snap(k)
         write(traj_path, snap, format="extxyz", append=(n_dumped[0] > 0))
         n_dumped[0] += 1
 
@@ -718,16 +700,16 @@ def main(argv=None) -> int:
         if k > 0:
             _update_unwrapped_and_work()
 
-        # 更新线性爬坡电场强度
-        if args.ramp_ps > 0.0:
-            ef_calc.set_scale(min(1.0, t_ps / args.ramp_ps))
+        # 更新线性爬坡电场强度 (直接改标量，不重置 Calculator 缓存!)
+        if args.ramp_ps > 0.0 and ef_bias.scale < 1.0:
+            ef_bias.scale = min(1.0, t_ps / args.ramp_ps)
 
         if k > 0 and (k % dump_n == 0 or k == nsteps):
             _dump_frame(k)
 
         if k % log_n == 0 or k == nsteps:
             E = float(atoms.get_potential_energy())
-            E_b = float(ef_calc.last_bias_E)
+            E_b = float(getattr(atoms.calc, "last_bias_E", 0.0)) if isinstance(atoms.calc, accel.BondGuard) else 0.0
             T = float(atoms.get_temperature())
             V = float(atoms.get_volume())
             rho = float(m_tot / V * 1.66054)
@@ -736,7 +718,6 @@ def main(argv=None) -> int:
                 s = atoms.get_stress(include_ideal_gas=True)
                 P = float(-np.mean(s[:3]) / units.bar)
 
-            # 扣除体系质心位移后的沿电场方向平均漂移 (正值表示顺电场方向移动)
             dr = unwrapped - unwrapped_0
             com_dr = np.sum(dr * masses_arr[:, None], axis=0) / m_tot
             dr_rel = dr - com_dr[None, :]
@@ -744,7 +725,7 @@ def main(argv=None) -> int:
             for sp, idx in sp_indices.items():
                 drifts[sp] = float(np.mean(dr_rel[idx, ax_idx]) * ax_sign) if len(idx) > 0 else float("nan")
 
-            e_cur_mag = float(np.linalg.norm(ef_calc.last_efield_vec))
+            e_cur_mag = float(e_mag * ef_bias.scale)
             csv_writer.writerow([
                 23, 9, args.ensemble, round(t_ps, 6), args.dt,
                 round(float(atoms.cell.lengths()[0]), 4), round(V, 3),
@@ -767,14 +748,18 @@ def main(argv=None) -> int:
             )
 
     _dump_frame(0)
-    dyn.attach(observer, interval=1)
+    dyn.attach(observer, interval=obs_interval)
     try:
         dyn.run(nsteps)
     finally:
         csv_fh.close()
 
-    log.info("[efield] 完成! 轨迹: %s (%d 帧) | 日志: %s | 元数据: %s",
-             traj_path, n_dumped[0], csv_path, meta_path)
+    # 写出最后一帧独立快照 .xyz 文件
+    final_snap, _, _, _ = _make_clean_snap(dyn.nsteps)
+    write(final_xyz_path, final_snap, format="extxyz")
+
+    log.info("[efield] 完成! 轨迹: %s (%d 帧) | 末帧快照: %s | 日志: %s | 元数据: %s",
+             traj_path, n_dumped[0], final_xyz_path, csv_path, meta_path)
     log.info("[efield] 下一步直接运行: python analyze_md.py --traj %s --outdir %s/analysis",
              traj_path, args.outdir)
     return 0

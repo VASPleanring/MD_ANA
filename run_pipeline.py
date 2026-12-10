@@ -183,9 +183,9 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
 
     # Stage 2: run_prod_md.py
     pr_d3 = str(pr.get("d3") or d3_mode)
+    prod_in_cfg = str(pr.get("input_from", "auto")).strip()
     cmd_prod = [
         python_bin, "-u", os.path.join(SCRIPT_DIR, "run_prod_md.py"),
-        "--equil-dir", equil_dir,
         "--outdir", prod_dir,
         "--model", model,
         "--head", head,
@@ -210,6 +210,15 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
     ]
     if pr.get("no_bonds", False):
         cmd_prod.append("--no-bonds")
+    if prod_in_cfg == "auto":
+        if bool(stages_cfg.get("equil", True)):
+            cmd_prod += ["--equil-dir", equil_dir]
+        else:
+            cmd_prod += ["--input", input_abs]
+    elif prod_in_cfg == "equil":
+        cmd_prod += ["--equil-dir", equil_dir]
+    else:
+        cmd_prod += ["--input", _abs_path(work_dir, prod_in_cfg)]
     if pr.get("reinit_vel", False):
         cmd_prod.append("--reinit-vel")
 
@@ -226,7 +235,7 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
 
     # Stage 4: run_efield_md.py
     ef_d3 = str(ef.get("d3") or d3_mode)
-    ef_in = str(ef.get("input_from", "equil")).strip()
+    ef_in = str(ef.get("input_from", "auto")).strip()
     cmd_efield = [
         python_bin, "-u", os.path.join(SCRIPT_DIR, "run_efield_md.py"),
         "--outdir", efield_dir,
@@ -256,12 +265,17 @@ def build_stage_commands(cfg: Dict[str, Any], gpu_override: Optional[str] = None
         "--threads", threads,
         "--seed", str(ef.get("seed", 1234)),
     ]
-    if ef_in == "equil":
+    if ef_in == "auto":
+        if bool(stages_cfg.get("equil", True)):
+            cmd_efield += ["--equil-dir", equil_dir]
+        else:
+            cmd_efield += ["--input", input_abs]
+    elif ef_in == "equil":
         cmd_efield += ["--equil-dir", equil_dir]
     elif ef_in == "prod":
-        cmd_efield += ["--input", os.path.join(prod_dir, "prod_traj.extxyz"), "--equil-dir", equil_dir]
+        cmd_efield += ["--input", os.path.join(prod_dir, "prod_traj.extxyz")]
     else:
-        cmd_efield += ["--input", _abs_path(work_dir, ef_in), "--equil-dir", equil_dir]
+        cmd_efield += ["--input", _abs_path(work_dir, ef_in)]
 
     if ef.get("efield_V_per_A") is not None:
         cmd_efield += ["--efield", str(ef["efield_V_per_A"])]
