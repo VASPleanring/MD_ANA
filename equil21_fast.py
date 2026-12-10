@@ -244,6 +244,9 @@ def parse_args(argv=None):
     g.add_argument("--fmax", type=float, default=0.5, help="LBFGS 收敛判据 (eV/Å)")
     g.add_argument("--min-steps1", type=int, default=5000, help="FIRE 最大步数")
     g.add_argument("--min-steps2", type=int, default=2000, help="LBFGS 最大步数")
+    g.add_argument("--min-maxstep", type=float, default=0.1, help="FIRE/LBFGS 单步最大位移上限 (Å, 默认 0.1 防爆炸)")
+    g.add_argument("--min-log-interval", type=int, default=25, help="Step 0 最小化进度日志间隔 (步, 默认 25)")
+    g.add_argument("--min-overlap-abort", type=float, default=0.5, help="最小化前若存在间距 < 该阈值 (Å) 的重叠原子对则立即报错中止 (0=禁用)")
 
     g = p.add_argument_group("键守卫 (防断键)")
     g.add_argument("--bonds", default="detect", choices=["detect", "off"],
@@ -843,21 +846,102 @@ def log_check(c):
 # ============================================================================
 # 5. 能量最小化
 # ============================================================================
+def _check_input_overlaps(atoms, abort_thr):
+    """最小化前快速检测 NaN 坐标与严重原子重叠 (如 0.0000 Å 重合原子)。"""
+    pos = atoms.get_positions()
+    if not np.all(np.isfinite(pos)):
+        raise RuntimeError("[Step 0] 输入结构包含 NaN/Inf 坐标，已中止最小化。")
+    if abort_thr <= 0:
+        return
+    from ase.neighborlist import neighbor_list
+    rc = max(1.0, float(abort_thr))
+    ii, jj, dd = neighbor_list("ijd", atoms, rc)
+    mask = ii < jj
+    ii, jj, dd = ii[mask], jj[mask], dd[mask]
+    if len(dd) == 0:
+        log.info("[Step 0] 输入结构自检通过: 无 < %.2f Å 原子重叠", rc)
+        return
+    dmin = float(dd.min())
+    syms = atoms.get_chemical_symbols()
+    bad_mask = dd < abort_thr
+    n_bad = int(bad_mask.sum())
+    if n_bad > 0:
+        order = np.argsort(dd)[:8]
+        samples = ", ".join(
+            f"{int(ii[k])}({syms[int(ii[k])]})-{int(jj[k])}({syms[int(jj[k])]}):{dd[k]:.4f}Å"
+            for k in order
+        )
+        raise RuntimeError(
+            f"[Step 0] 检测到输入结构存在 {n_bad} 对严重原子重叠 (d_min={dmin:.4f} Å < 阈值 {abort_thr:.2f} Å): "
+            f"{samples}。继续最小化会导致力发散与后续核对卡死，请先修复初始结构 (如检查 PF6- 或提高建模最小距离)！"
+        )
+    log.info("[Step 0] 输入结构自检通过: d_min=%.3f Å (>= %.2f Å)", dmin, abort_thr)
+
+
+def _run_opt_with_progress(opt_cls, label, atoms, target_fmax, max_steps, maxstep, log_interval, **opt_kw):
+    """带周期进度日志与 NaN/发散即时拦截的 ASE 优化器运行封装。"""
+    t_stage = time.time()
+    opt = opt_cls(atoms, logfile=None, maxstep=maxstep, **opt_kw)
+    state = {"step": 0, "last_e": float("nan"), "last_fmax": float("nan")}
+    interval = max(1, int(log_interval))
+
+    def _obs():
+        k = state["step"]
+        e = float(atoms.get_potential_energy())
+        f = atoms.get_forces()
+        if (not np.isfinite(e)) or (not np.all(np.isfinite(f))) or (not np.all(np.isfinite(atoms.get_positions()))):
+            raise RuntimeError(f"[Step 0 | {label}] 第 {k} 步出现 NaN/Inf (E={e})，结构已发散，立即中止！")
+        fmax = float(np.sqrt((f ** 2).sum(1)).max())
+        state["last_e"] = e
+        state["last_fmax"] = fmax
+        if k == 0 or (k % interval == 0) or fmax <= target_fmax:
+            el = max(time.time() - t_stage, 1e-6)
+            rate = k / el if k > 0 else 0.0
+            pct = 100.0 * k / max(1, max_steps)
+            log.info("[Step 0 | %-5s] step=%4d/%d (%5.1f%%) | E=%11.3f eV | fmax=%8.3f eV/Å (目标 %.2f) | %.2f st/s | %s",
+                     label, k, max_steps, pct, e, fmax, target_fmax, rate, fmt_dur(el))
+        state["step"] = k + 1
+
+    opt.attach(_obs, interval=1)
+    conv = bool(opt.run(fmax=target_fmax, steps=max_steps))
+    total_steps = max(0, state["step"] - 1)
+    el = max(time.time() - t_stage, 1e-6)
+    log.info("[Step 0 | %-5s] 结束 (%s) | 步数=%d/%d | E=%.3f eV | fmax=%.3f eV/Å | 用时 %s",
+             label, "已收敛" if conv else "达上限未收敛", total_steps, max_steps,
+             state["last_e"], state["last_fmax"], fmt_dur(el))
+    return conv, total_steps
+
+
 def minimize(a, atoms):
-    log.info("[Step 0] 两步能量最小化 (FIRE 快速消除重叠 → LBFGS 精修), 无守卫")
+    log.info("[Step 0] 两步能量最小化 (FIRE 快速消除重叠 → LBFGS 精修), maxstep=%.3f Å, 进度间隔=%d 步, 无守卫",
+             a.min_maxstep, a.min_log_interval)
+    _check_input_overlaps(atoms, a.min_overlap_abort)
     t0 = time.time()
-    c1 = FIRE(atoms, logfile=None).run(fmax=2.0 * a.fmax, steps=a.min_steps1)
-    c2 = LBFGS(atoms, logfile=None, memory=100).run(fmax=a.fmax, steps=a.min_steps2)
-    atoms.wrap()
-    info = {"fire_converged": bool(c1), "lbfgs_converged": bool(c2),
-            "E_eV": float(atoms.get_potential_energy()),
-            "fmax_eV_A": float(np.sqrt((atoms.get_forces() ** 2).sum(1)).max()), "wall_s": round(time.time() - t0, 1)}
+    c1, s1 = _run_opt_with_progress(
+        FIRE, "FIRE", atoms, 2.0 * a.fmax, a.min_steps1, a.min_maxstep, a.min_log_interval
+    )
     if not c1:
-        log.warning("[Step 0] FIRE 未收敛 (fmax=%.2f eV/Å), 后续 LBFGS 继续弛豫", 2 * a.fmax)
+        log.warning("[Step 0] FIRE 未收敛 (目标 fmax=%.2f eV/Å), 转入 LBFGS 继续弛豫", 2.0 * a.fmax)
+    c2, s2 = _run_opt_with_progress(
+        LBFGS, "LBFGS", atoms, a.fmax, a.min_steps2, a.min_maxstep, a.min_log_interval, memory=100
+    )
+    atoms.wrap()
+    e_fin = float(atoms.get_potential_energy())
+    f_fin = atoms.get_forces()
+    fmax_fin = float(np.sqrt((f_fin ** 2).sum(1)).max())
+    if (not np.isfinite(e_fin)) or (not np.isfinite(fmax_fin)) or (fmax_fin < 1e-9 and len(atoms) > 1):
+        raise RuntimeError(
+            f"[Step 0] 最小化结果异常 (E={e_fin:.3f} eV, fmax={fmax_fin:.6f} eV/Å)，"
+            "疑似原子坐标发散或邻居表边数为 0，已中止后续流程以防卡死！"
+        )
+    info = {"fire_converged": bool(c1), "lbfgs_converged": bool(c2),
+            "fire_steps": int(s1), "lbfgs_steps": int(s2),
+            "E_eV": e_fin, "fmax_eV_A": fmax_fin, "wall_s": round(time.time() - t0, 1)}
     if not c2:
         log.warning("[Step 0] LBFGS 未收敛 (fmax=%.2f eV/Å); 建议增大 --min-steps2 或检查初始重叠", a.fmax)
-    log.info("[Step 0] 完成 | L=%.3f Å | ρ=%.3f g/cm³ | E=%.3f eV | fmax=%.3f eV/Å | 用时 %s",
-             atoms.cell.lengths()[0], density(atoms), info["E_eV"], info["fmax_eV_A"], fmt_dur(info["wall_s"]))
+    log.info("[Step 0] 完成 | L=%.3f Å | ρ=%.3f g/cm³ | E=%.3f eV | fmax=%.3f eV/Å | 步数(FIRE=%d, LBFGS=%d) | 用时 %s",
+             atoms.cell.lengths()[0], density(atoms), info["E_eV"], info["fmax_eV_A"],
+             s1, s2, fmt_dur(info["wall_s"]))
     return info
 
 
@@ -970,6 +1054,7 @@ def fresh_setup(ctx):
 
     # ---- 快速后端核对 → NVT/NPT 后端决策 ----
     if ctx.kind_nvt == "fast":
+        log.info("[核对] 开始快速 vs 标准后端一致性核对 (static / strain / mirror)...")
         check = accel.consistency_report(atoms, ctx.base_nvt, ctx.get_std(), strain=a.strain_test)
         log_check(check)
         if not (check["static_ok"] and check.get("mirror_ok", True)):
